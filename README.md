@@ -8,34 +8,13 @@
 
 ---
 
-## 效果展示（动图直出 + 2K 视频）
+## 效果展示
 
-> 表格内为轻量动图预览（GitHub 页面可直接播放），点击下方链接可查看/下载 [`film-out/`](film-out/) 中的 2K MP4。
+Silky 的展示视频（1K / 60Hz）：
 
-### 人物受光对比（开启受光 vs 关闭受光）
+<video src="film-out/silky-flow-showcase-175-en-1k-60hz.mp4" controls width="100%"></video>
 
-开启受光后，系统会根据物理天光、森林丁达尔树影光斑、屏幕空间自阴影、背面 HG 透射与双轨白平衡对人物进行实时重打光，并与背景大气环境自然融合。
-
-| 场景 | 开启受光 (Lit) | 关闭受光 (Unlit) |
-| :--- | :--- | :--- |
-| **晴空 (Clear)** | ![晴空-开启受光](film-out/preview/mao-clear-lit-4k.webp)<br>[▶ 2K 视频 (mao-clear-lit-2k.mp4)](film-out/mao-clear-lit-2k.mp4) | ![晴空-关闭受光](film-out/preview/mao-clear-unlit-4k.webp)<br>[▶ 2K 视频 (mao-clear-unlit-2k.mp4)](film-out/mao-clear-unlit-2k.mp4) |
-| **森林 (Forest)** | ![森林-开启受光](film-out/preview/mao-forest-lit-4k.webp)<br>[▶ 2K 视频 (mao-forest-lit-2k.mp4)](film-out/mao-forest-lit-2k.mp4) | ![森林-关闭受光](film-out/preview/mao-forest-unlit-4k.webp)<br>[▶ 2K 视频 (mao-forest-unlit-2k.mp4)](film-out/mao-forest-unlit-2k.mp4) |
-| **日落 (Sunset)** | ![日落-开启受光](film-out/preview/mao-sunset-lit-4k.webp)<br>[▶ 2K 视频 (mao-sunset-lit-2k.mp4)](film-out/mao-sunset-lit-2k.mp4) | ![日落-关闭受光](film-out/preview/mao-sunset-unlit-4k.webp)<br>[▶ 2K 视频 (mao-sunset-unlit-2k.mp4)](film-out/mao-sunset-unlit-2k.mp4) |
-
-### 光学玻璃与物理交互演示
-
-| 液态玻璃光照 | 方解石双折射玻璃光照 | 视觉小说晴空方解石玻璃 |
-| :--- | :--- | :--- |
-| ![液态玻璃光照](film-out/preview/glass-material-light-liquid-4k.webp)<br>[▶ 2K 视频](film-out/glass-material-light-liquid-2k.mp4) | ![方解石双折射玻璃光照](film-out/preview/glass-material-light-calcite-4k.webp)<br>[▶ 2K 视频](film-out/glass-material-light-calcite-2k.mp4) | ![视觉小说晴空方解石玻璃](film-out/preview/glass-vn-clear-calcite-4k.webp)<br>[▶ 2K 视频](film-out/glass-vn-clear-calcite-2k.mp4) |
-
-- **流式回复**：[▶ stream-reply-2k.mp4](film-out/stream-reply-2k.mp4)
-- **气泡工具栏水滴分裂与收拢**：[▶ toolbar-drop-pull-collapse-2k.mp4](film-out/toolbar-drop-pull-collapse-2k.mp4)
-- **上拉 / 下拉弹射搜索**：[▶ new-chat-pull-search-2k.mp4](film-out/new-chat-pull-search-2k.mp4)
-- **抽屉开关**：[▶ drawer-open-close-2k.mp4](film-out/drawer-open-close-2k.mp4)
-- **悬停与顶栏交互**：[▶ hover-drawer-bars-2k.mp4](film-out/hover-drawer-bars-2k.mp4)
-- **滑块与开关物理**：[▶ choice-toggle-slider-2k.mp4](film-out/choice-toggle-slider-2k.mp4)
-- **输入框换行与光标**：[▶ input-newline-2k.mp4](film-out/input-newline-2k.mp4)
-- **暗色静止（零帧休眠）**：[▶ idle-dark-2k.mp4](film-out/idle-dark-2k.mp4)
+[▶ 查看 / 下载展示视频 (silky-flow-showcase-175-en-1k-60hz.mp4)](film-out/silky-flow-showcase-175-en-1k-60hz.mp4)
 
 ---
 

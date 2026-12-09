@@ -21,3 +21,7 @@
 .DS_Store
 __pycache__/
 *.pyc
+
+# 展示视频与导出素材：只保留 README 引用的展示视频入库，其余本地保存
+/film-out/*
+!/film-out/silky-flow-showcase-175-en-1k-60hz.mp4

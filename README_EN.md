@@ -8,34 +8,13 @@ If you like Silky, please give it a star—thank you!
 
 ---
 
-## Visual Showcase (Animated Previews + 2K Videos)
+## Visual Showcase
 
-> The tables below display lightweight animated WebP previews directly on GitHub; click the links underneath to view or download the 2K MP4s in [`film-out/`](film-out/).
+Silky's showcase video (1K / 60Hz):
 
-### Character Lighting Comparison (Lit vs. Unlit)
+<video src="film-out/silky-flow-showcase-175-en-1k-60hz.mp4" controls width="100%"></video>
 
-With character lighting enabled, Silky dynamically relights the character using physical skylight, forest Tyndall dappled sunlight, screen-space self-shadowing, back-surface HG transmission, and dual-track white balance so the character blends naturally into the atmospheric background.
-
-| Scene | Lit (Lighting Enabled) | Unlit (Lighting Disabled) |
-| :--- | :--- | :--- |
-| **Clear Sky** | ![Clear Sky - Lit](film-out/preview/mao-clear-lit-4k.webp)<br>[▶ 2K Video (mao-clear-lit-2k.mp4)](film-out/mao-clear-lit-2k.mp4) | ![Clear Sky - Unlit](film-out/preview/mao-clear-unlit-4k.webp)<br>[▶ 2K Video (mao-clear-unlit-2k.mp4)](film-out/mao-clear-unlit-2k.mp4) |
-| **Forest** | ![Forest - Lit](film-out/preview/mao-forest-lit-4k.webp)<br>[▶ 2K Video (mao-forest-lit-2k.mp4)](film-out/mao-forest-lit-2k.mp4) | ![Forest - Unlit](film-out/preview/mao-forest-unlit-4k.webp)<br>[▶ 2K Video (mao-forest-unlit-2k.mp4)](film-out/mao-forest-unlit-2k.mp4) |
-| **Sunset** | ![Sunset - Lit](film-out/preview/mao-sunset-lit-4k.webp)<br>[▶ 2K Video (mao-sunset-lit-2k.mp4)](film-out/mao-sunset-lit-2k.mp4) | ![Sunset - Unlit](film-out/preview/mao-sunset-unlit-4k.webp)<br>[▶ 2K Video (mao-sunset-unlit-2k.mp4)](film-out/mao-sunset-unlit-2k.mp4) |
-
-### Optical Glass & UI Physics Demos
-
-| Liquid Glass Lighting | Calcite Birefringent Glass Lighting | Visual Novel Clear-Sky Calcite Glass |
-| :--- | :--- | :--- |
-| ![Liquid Glass Lighting](film-out/preview/glass-material-light-liquid-4k.webp)<br>[▶ 2K Video](film-out/glass-material-light-liquid-2k.mp4) | ![Calcite Birefringent Glass Lighting](film-out/preview/glass-material-light-calcite-4k.webp)<br>[▶ 2K Video](film-out/glass-material-light-calcite-2k.mp4) | ![Visual Novel Clear-Sky Calcite Glass](film-out/preview/glass-vn-clear-calcite-4k.webp)<br>[▶ 2K Video](film-out/glass-vn-clear-calcite-2k.mp4) |
-
-- **Streaming Reply**: [▶ stream-reply-2k.mp4](film-out/stream-reply-2k.mp4)
-- **Droplet-Splitting Bubble Toolbar**: [▶ toolbar-drop-pull-collapse-2k.mp4](film-out/toolbar-drop-pull-collapse-2k.mp4)
-- **Pull-to-Search Slingshot**: [▶ new-chat-pull-search-2k.mp4](film-out/new-chat-pull-search-2k.mp4)
-- **Drawer Open & Close**: [▶ drawer-open-close-2k.mp4](film-out/drawer-open-close-2k.mp4)
-- **Hover & Top-Bar Interactions**: [▶ hover-drawer-bars-2k.mp4](film-out/hover-drawer-bars-2k.mp4)
-- **Choice, Toggle & Slider Physics**: [▶ choice-toggle-slider-2k.mp4](film-out/choice-toggle-slider-2k.mp4)
-- **Input Newline & Caret**: [▶ input-newline-2k.mp4](film-out/input-newline-2k.mp4)
-- **Idle Dark (Zero-Frame Sleep)**: [▶ idle-dark-2k.mp4](film-out/idle-dark-2k.mp4)
+[▶ View / download the showcase video (silky-flow-showcase-175-en-1k-60hz.mp4)](film-out/silky-flow-showcase-175-en-1k-60hz.mp4)
 
 ---
 
