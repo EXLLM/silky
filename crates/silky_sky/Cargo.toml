@@ -1,0 +1,28 @@
+[package]
+name = "silky_sky"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "真实的天空与它投下的光：物理大气、体积云、星空、极光、水面，以及照在人物和页面上的光影（裸 wgpu + WGSL）"
+
+[dependencies]
+# 与 silky_flat 的渲染器用同一份 wgpu（同一个 git 版本），设备、纹理、命令编码器可以直接共用
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+# 着色器源码与热重载（调试构建的桌面端改了 WGSL 存盘就换上）
+silky_shader = { path = "../silky_shader" }
+# 森林的贴图（assets/forest，编进程序里）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# 彩虹的表（drops.rs）按半精度传给显卡
+half = "2"
+
+[dev-dependencies]
+# examples/sky_shot.rs：无窗口地建一个设备，把各个场景画成 PNG
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles"] }
+pollster = "0.4"
+# examples/sky_shot.rs：立绘之外也能给一个 2D Rig 模型（按网格的形体，见 actor.rs 的 update_layered）
+silky_rig = { path = "../silky_rig", features = ["gpu"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

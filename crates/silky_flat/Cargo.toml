@@ -1,0 +1,138 @@
+[package]
+name = "silky_flat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+workspace = "../.."
+description = "平表界面：窗口直接驱动多张表，按依赖更新，增量排版并生成图元和命中区；连同窗口与事件循环、平台输入、文字排版、wgpu 渲染器"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+unicode-segmentation = "1.12"
+anyhow = "1"
+log = "0.4"
+smallvec = { version = "1", features = ["union", "const_generics"] }
+async-task = "4"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+parking_lot = "0.12"
+# 字形与整形缓存等高频查找用它代替默认的 SipHash，种子每个进程随机
+foldhash = "0.2"
+# 整形缓存的表：拿借来的文字直接查，查到了不用先把文字存一份当键
+hashbrown = { version = "0.17", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
+# 与 silky_rig 的 GPU 画法用同一份 wgpu（同一个 git 版本），设备、纹理、命令编码器可以直接共用
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles", "metal", "dx12"] }
+# 着色器源码与热重载（调试构建的桌面端改了 WGSL 存盘就换上）
+silky_shader = { path = "../silky_shader" }
+# 文字：字体库与整形（harfrust）。读字体（轮廓、字符表、彩色字形）用它带的 skrifa，栅格化自己做（glyph_raster.rs）
+cosmic-text = { version = "0.19", default-features = false, features = ["std"] }
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-script = "0.5"
+# 路径贴图的矩形分配（字形贴图集按行自己分，见 atlas.rs）
+etagere = "0.2"
+# 位图 emoji（CBDT、sbix）里是 PNG
+image = { version = "0.25", default-features = false, features = ["png"] }
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+rfd = "0.15"
+open = "5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+libc = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSOperation",
+    "NSRunLoop",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSLocale",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSProcessInfo",
+    "NSRange",
+    "NSSet",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSValue",
+    "block2",
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationSound",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+objc2-quartz-core = { version = "0.3", features = [
+    "CABase",
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalLayer",
+    "objc2-core-foundation",
+] }
+objc2-ui-kit = { version = "0.3", features = [
+    "NSText",
+    "UIApplication",
+    "UIColor",
+    "UIOpenURLContext",
+    "UIScene",
+    "UISceneDefinitions",
+    "UISceneOptions",
+    "UISceneSession",
+    "UISceneConfiguration",
+    "UIWindowScene",
+    "UIEvent",
+    "UIGeometry",
+    "UIKeyCommand",
+    "UIPasteboard",
+    "UIPress",
+    "UIPressesEvent",
+    "UIKey",
+    "UIResponder",
+    "UIScreen",
+    "UITextInput",
+    "UITextInputTraits",
+    "UITouch",
+    "UITraitCollection",
+    "UIView",
+    "UIViewController",
+    "UIWindow",
+    "UIInterface",
+    "UICommand",
+    "UIMenuElement",
+    "UIDevice",
+    "UIDocumentPickerViewController",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

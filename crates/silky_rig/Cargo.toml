@@ -1,0 +1,27 @@
+[package]
+name = "silky_rig"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Live2D 模型（model3.json + .moc3）的读取、动作、物理与渲染（wgpu 着色器与软件光栅化）；形变用 Live2D Cubism Core（不随源码发布，见 build.rs）"
+
+[dependencies]
+# 贴图解码（与主程序同一版本，不额外编译解码器）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json = "1"
+# 模型文件的 SHA-256（allow.rs：许可批下来之前只认内置的人物）。app 已经带着它，不多占体积
+ring = "0.17"
+# GPU 画法（gpu.rs）。与 silky_flat 的渲染器用同一份 wgpu（同一个 git 版本），设备、纹理、命令编码器可以直接共用
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl"], optional = true }
+silky_shader = { path = "../silky_shader", optional = true }
+
+[features]
+gpu = ["dep:wgpu", "dep:silky_shader"]
+
+[dev-dependencies]
+# tests/gpu.rs：无窗口地建一个设备，把 GPU 画法与 CPU 画法逐像素对照
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles"] }
+pollster = "0.4"

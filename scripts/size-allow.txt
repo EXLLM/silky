@@ -1,0 +1,6 @@
+# 规模白名单：超过硬上限、暂时还留着的。规矩见根目录 silky.md 的「规模上限」。
+# 每行「键 上限 原因」；上限只许往下调，拆完一部分就跑 python3 scripts/size.py --tighten。
+# 原因写「待拆」的是定规矩时就已经超了的老文件，按 silky.md 的拆分清单逐个处理。
+
+app/src/i18n/en.rs 1569 纯数据表（英文翻译）
+crates/silky_sky/src/preset.rs::fn:preset 375 数据表（天空预设参数）

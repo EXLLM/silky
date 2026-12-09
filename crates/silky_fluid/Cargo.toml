@@ -1,0 +1,20 @@
+[package]
+name = "silky_fluid"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "在显卡上解的流体：液态玻璃的水面（线性化浅水方程，带表面张力的色散）与墨水（Stable Fluids：半拉格朗日平流、涡量约束、压力投影），裸 wgpu + WGSL"
+
+[dependencies]
+# 与 silky_flat 的渲染器用同一份 wgpu（同一个 git 版本），设备、纹理、命令编码器直接共用
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+silky_shader = { path = "../silky_shader" }
+
+[dev-dependencies]
+# tests/：无窗口地建一个设备，拿显卡上的解与 CPU 上同一套离散格式对照
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles"] }
+pollster = "0.4"

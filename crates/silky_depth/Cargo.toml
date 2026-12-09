@@ -1,0 +1,20 @@
+[package]
+name = "silky_depth"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "从一张图估出深度（Depth Anything V2 Small，自己写的 WGSL 在显卡上推理）：背景图的光影要它"
+
+[dependencies]
+# 与 silky_flat 的渲染器用同一份 wgpu（同一个 git 版本）。设备是自己另建的（无窗口），后端跟着整个工作区打开的那几个
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# 单独跑测试、例子时也要有后端
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles"] }
+# examples/depth_shot.rs：读一张图，把深度图存成 PNG
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.silky.chat">
+
+    <!-- 聊天、模型列表、联网搜索、朗读、MCP 都要联网：没有这项权限时连 socket 都开不了，所有请求一律失败 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 回复写完的系统通知（Android 13 起要用户同意，见 SilkyActivity.requestNotificationPermission） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 本地 Agent 直接用路径读写手机存储（/storage/emulated/0）：Android 11 起是“所有文件访问”，
+         要用户在系统设置里打开（见 SilkyActivity.requestAllFilesAccess）。Google Play 只给文件管理一类的应用批这项权限 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Android 10 没有上面那项：存储读写权限加 requestLegacyExternalStorage，效果一样 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- 长任务（本地 Agent 的命令、后台命令、下载 Linux 环境）进行中切到后台时不被系统杀掉：挂一个前台服务（见 SilkyService）。
+         Android 14 起前台服务要声明类型：这种用途不属于系统列出的任何一类，用 specialUse -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- extractNativeLibs=true：本地 Agent 的 Linux 环境要执行 libproot.so、libproot-loader.so，
+         Android 10 起应用只能执行安装时解压到 nativeLibraryDir 的文件（代价是 .so 在磁盘上多一份）。
+         配置里有 API Key：不进系统备份，也不能被 adb backup 带走。
+         Android 12 起 allowBackup 管不到设备迁移，由 dataExtractionRules 排除 -->
+    <application
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:requestLegacyExternalStorage="true"
+        android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true"
+        android:theme="@style/SilkyTheme">
+
+        <!-- 配置变化（旋转、深色模式、字号、粗体文字……）由 silky_flat 自己处理，不重建 Activity。
+             软键盘模式以 SilkyActivity.onCreate 里的设置为准，这里写成一致的值 -->
+        <service
+            android:name="dev.silky.mobile.SilkyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps commands that the user's local AI agent started running while the app is in the background" />
+        </service>
+
+        <activity
+            android:name="dev.silky.mobile.SilkyActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize|stateUnchanged"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|mcc|mnc|grammaticalGender">
+            <meta-data android:name="silky.lib_name" android:value="silky_chat" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

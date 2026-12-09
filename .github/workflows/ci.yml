@@ -1,0 +1,54 @@
+# 每次推送：构建、测试（显卡用 Mesa 的 lavapipe 软件渲染）、许可检查、文件规模检查。
+# 不带 Live2D Cubism Core（专有 SDK，不能放进 CI），顺带证明没有它也能编译；像素对照图（SILKY_GOLD）不比。
+name: CI
+
+on:
+  push:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+      WGPU_BACKEND: vulkan
+      LP_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            silky-ai-hd
+      - name: 系统依赖
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev mesa-vulkan-drivers
+      - name: 构建
+        run: cargo build --workspace --exclude silky-ai-chat-android --all-targets
+      - name: 测试
+        run: cargo test --workspace --exclude silky-ai-chat-android -- --test-threads=1
+      - name: 网络后端的测试
+        working-directory: silky-ai-hd
+        run: cargo test
+
+  licenses:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        dir: [., silky-ai-hd]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ${{ matrix.dir }}/Cargo.toml
+          command: check licenses
+
+  size:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 文件与函数的规模（见 silky.md）
+        run: python3 scripts/size.py

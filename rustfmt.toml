@@ -1,0 +1,2 @@
+# 代码是手工按宽行排版的，不要用 rustfmt 重排（cargo fmt 会改动几百个文件）
+disable_all_formatting = true
