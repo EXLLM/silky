@@ -1,0 +1,33 @@
+# source: https://docs.mistral.ai/inference/conversations/function-calling (Output of the tool-call request; md: https://docs.mistral.ai/llms/inference/conversations/function-calling/llms.txt)
+{
+  "id": "7cbd8962041442459eb3636e1e3cbf10",
+  "object": "chat.completion",
+  "model": "mistral-large-latest",
+  "usage": {
+    "prompt_tokens": 94,
+    "completion_tokens": 30,
+    "total_tokens": 124
+  },
+  "created": 1721403550,
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "tool_calls",
+      "message": {
+        "content": "",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "retrieve_payment_status",
+              "arguments": "{\"transaction_id\": \"T1001\"}"
+            },
+            "id": "D681PevKs",
+            "type": "function"
+          }
+        ],
+        "prefix": false,
+        "role": "assistant"
+      }
+    }
+  ]
+}

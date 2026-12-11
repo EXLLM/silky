@@ -1,0 +1,6 @@
+fluid move
+fluid down
+bar move
+fluid move
+bar up
+fluid up

@@ -1,0 +1,85 @@
+[package]
+name = "silky-chat"
+version = "1.0.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+workspace = ".."
+description = "Silky Chat：直接建在 wgpu 上的版本（界面见 crates/silky_flat）"
+
+[lib]
+name = "silky_chat"
+path = "src/lib.rs"
+
+# 可执行文件沿用原来的名字：与 app_id、配置目录（silky-ai-chat）以及 iOS 的 CFBundleExecutable 一致
+[[bin]]
+name = "silky-ai-chat"
+path = "src/main.rs"
+
+[dependencies]
+# 新界面引擎（平表），界面一块一块地搬过去
+silky_flat = { path = "../crates/silky_flat" }
+silky_shader = { path = "../crates/silky_shader" }
+unicode-segmentation = "1.12"
+smallvec = { version = "1", features = ["union", "const_generics"] }
+# 后端：长驻网络线程 + SPSC 字节环的流式聊天管道（OpenAI 兼容接口、模型列表、连接池）
+stream_pipe = { path = "../silky-ai-hd" }
+# 设置与对话记录持久化
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+bytes = "1"
+dirs = "6"
+# 后端各请求的回复端是 tokio 的 oneshot / mpsc（与执行器无关，可以直接在前台任务里 await）
+tokio = { version = "1", default-features = false, features = ["sync"] }
+# Markdown 解析：拉取式解析器（CommonMark + GFM 表格 / 删除线 / 任务列表），只用解析器
+pulldown-cmark = { version = "0.13", default-features = false }
+# 视觉小说背景图、头像：导入时解码、校验并限制尺寸
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# 视觉小说的人物形象：2D 角色网格与骨骼形变模型（读取、形变、显卡渲染），见 crates/silky_rig
+silky_rig = { path = "../crates/silky_rig", features = ["gpu"] }
+# 导入打包成 .zip 的模型资源时解压 deflate
+miniz_oxide = "0.8"
+# sha256（核对下载的 Linux 系统包）：rustls 已经带着它，不多占体积
+ring = "0.17"
+# 本地 agent 的 fetch 按网页的字符集解码（GBK 之类）：朗读用的音频库已经带着它，不多占体积
+encoding_rs = "0.8"
+# 天空背景：物理大气、云、星空、极光，以及照到人物和页面上的光（裸 wgpu + WGSL）
+silky_sky = { path = "../crates/silky_sky" }
+# 液态玻璃的水面、墨水：在显卡上解的流体（浅水方程、Stable Fluids）
+silky_fluid = { path = "../crates/silky_fluid" }
+# 背景光影：从背景图估出深度（Depth Anything V2 Small，自己写的 WGSL 在显卡上推理）
+silky_depth = { path = "../crates/silky_depth" }
+anyhow = "1"
+# 着色器参数按字节交给显卡：有填充字节的结构体编译不过
+bytemuck = { version = "1", features = ["derive"] }
+# 液态玻璃的光谱表按半精度浮点传给显卡（可线性过滤）
+half = "2"
+# 本地 agent（ai/agent.rs）：grep 的正则、glob 的模式、按 .gitignore 遍历目录（都是 ripgrep 自己用的库）
+regex = "1"
+# 正则脚本（兼容 SillyTavern）：JavaScript 的正则常用前后查找、反向引用，regex 不支持
+fancy-regex = "0.19"
+globset = "0.4"
+ignore = "0.4"
+# 朗读的音频输出（cpal：Linux 上走 ALSA / PipeWire 兼容层，Android 走 AAudio，iOS / macOS 走 Core Audio）。
+# 裸 PCM 边下边播不经解码器；服务端不支持 pcm 时退回 mp3 / wav，只开这两种解码
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "wav"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# 移动端用系统分配器：Android 的 scudo 与 iOS 的 libmalloc 都针对各自系统调过
+mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# 本地 agent 停下命令时连它的子进程一起杀（kill 整个进程组）
+libc = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# 朗读前把音频会话设成播放类：静音开关打开时照样出声
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,21 @@
+# 本项目不接受 PR：有人开 PR 就留一句说明并关掉。
+# 用 pull_request_target 拿到写权限，但不检出、不运行 PR 里的任何代码；PR 的标题和正文也不进命令行。
+name: Close PRs
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          gh pr close "$NUMBER" --repo "$REPO" --comment "感谢你的时间！本项目不接受 PR，这个 PR 会自动关闭。Thanks for your time! This project does not accept pull requests, so this one is closed automatically."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}

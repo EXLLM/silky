@@ -1,0 +1,9 @@
+settings open glass: chat=Some(7) glass=true studio=false picker=false focus=false frame=true
+glass close: chat=Some(7) glass=true studio=false picker=false focus=true frame=true
+settings open studio: chat=Some(7) glass=false studio=true picker=false focus=false frame=true
+studio close: chat=Some(7) glass=false studio=true picker=false focus=true frame=true
+history open: chat=Some(8) glass=false studio=false picker=false focus=true frame=true
+ghost open ignored: chat=Some(8) glass=false studio=false picker=false focus=true frame=true
+current open: chat=Some(7) glass=false studio=false picker=false focus=true frame=true
+chat select: chat=Some(7) glass=false studio=false picker=true focus=false frame=true
+picker close: chat=Some(7) glass=false studio=false picker=false focus=true frame=true

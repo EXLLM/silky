@@ -1,0 +1,18 @@
+[package]
+name = "silky_shader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "着色器源码与热重载：编进二进制一份，调试构建的桌面端另外盯着磁盘上的文件，改了就在错误范围里重建管线"
+
+[dependencies]
+# 与 silky_flat 的渲染器用同一份 wgpu（同一个 git 版本）
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false }
+
+[dev-dependencies]
+# tests/：无窗口地建一个设备，验证有错的着色器被错误范围接住、不交给未捕获错误处理（默认 panic）
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false, features = ["wgsl", "std", "vulkan", "gles"] }
+pollster = "0.4"

@@ -1,0 +1,112 @@
+# 构建并发布移动端安装包（iOS .ipa 与 Android .apk）。
+# 触发方式：
+# 1. 推送 v* 标签（例如 git tag v1.0.0 && git push origin v1.0.0）自动创建 Release 并上传附件；
+# 2. 在 GitHub Actions 页面手动触发 workflow_dispatch（可从运行结果下载 Artifacts，填 tag 则同步发布到 Release）。
+name: Mobile Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：发布到指定 Release Tag（留空则仅生成 Actions Artifact）'
+        required: false
+        default: ''
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  ios:
+    name: Build iOS IPA (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            silky-ai-hd
+
+      - name: 构建 SilkyChat.ipa
+        run: bash scripts/ios.sh ipa --release
+
+      - name: 上传 iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SilkyChat-ios-ipa
+          path: target/ios-app/SilkyChat.ipa
+          if-no-files-found: error
+
+  android:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            silky-ai-hd
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Android 35 平台、Build-Tools 与 NDK r28
+        run: |
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+
+      - name: 构建 silky-chat.apk
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: bash scripts/android.sh build --abi arm64 --release
+
+      - name: 上传 Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: silky-chat-android-apk
+          path: target/android-apk/release-arm64-v8a/silky-chat.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [ios, android]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 上传到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/SilkyChat.ipa
+            dist/silky-chat.apk

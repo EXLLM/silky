@@ -1,0 +1,33 @@
+[package]
+name = "stream_pipe"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/EXLLM/silky"
+authors = ["EXLLM"]
+
+# 独立 workspace：本目录位于上级 silky-ai-chat workspace 之内，不声明会被其吸收而无法单独构建。
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+crossbeam-utils = "0.8"
+http = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "process"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+webpki-roots = "1"
+memchr = "2"
+core_affinity = "0.8"
+h2 = "0.4"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+zeroize = "1"
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

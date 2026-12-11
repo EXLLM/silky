@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色：底色与界面的页面底色一致，启动时不闪一下别的颜色。深色的在 values-night 里 -->
+    <style name="SilkyTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/silky_page</item>
+    </style>
+    <color name="silky_page">#f0f3f7</color>
+</resources>

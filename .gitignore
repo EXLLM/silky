@@ -1,0 +1,27 @@
+# 构建产物（Android 包、iOS 包、proot 也都在 target/ 下）
+/target
+/silky-ai-hd/target
+
+# Live2D 样例模型：scripts/fetch_live2d_samples.sh 取来给开发和测试用，不随源码、程序发布
+/assets/live2d/
+
+# bench 示例的截图目录
+/dummy/
+/verify/
+/verify-scroll/
+
+# 签名密钥与本地配置
+*.jks
+*.keystore
+.env
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc
+
+# 展示视频与导出素材：只保留 README 引用的展示视频入库，其余本地保存
+/film-out/*
+!/film-out/silky-flow-showcase-175-en-1k-60hz.mp4

@@ -1,0 +1,19 @@
+[package]
+name = "silky-ai-chat-android"
+version = "1.0.0"
+edition = "2024"
+publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# Java 端以 System.loadLibrary("silky_chat") 加载 libsilky_chat.so
+[lib]
+name = "silky_chat"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 应用本体的库也叫 silky_chat：换个名字引入，免得与这个 cdylib 同名
+silky_chat_app = { package = "silky-chat", path = "../../app" }
+silky_flat = { path = "../../crates/silky_flat" }

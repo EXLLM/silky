@@ -1,0 +1,60 @@
+# 界面全在 crates/silky_flat：平表排版绘制，连同窗口、输入、文字与 wgpu 渲染器。
+# 应用本体在 app/，2D Rig 在 crates/silky_rig，Android 的 cdylib 在 mobile/android。
+# 根目录 `cargo build/run` 只作用于桌面端应用（default-members），其他成员需显式 -p 指定。
+# workspace 同时防止被上级目录的 workspace 意外吸收导致 [profile.*] 静默失效。
+[workspace]
+members = ["app", "crates/silky_depth", "crates/silky_flat", "crates/silky_fluid", "crates/silky_rig", "crates/silky_shader", "crates/silky_sky", "mobile/android"]
+default-members = ["app"]
+resolver = "2"
+# silky-ai-hd 是独立 workspace 的后端库，以 path 依赖引入，不作为本 workspace 成员；
+exclude = ["target", "silky-ai-hd", "legacy"]
+
+# 全工作区共用的包元数据：各成员用 `xxx.workspace = true` 继承
+[workspace.package]
+license = "Apache-2.0"
+repository = "https://github.com/EXLLM/silky"
+authors = ["EXLLM"]
+
+[profile.dev]
+split-debuginfo = "unpacked"
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+# 依赖用 O3 即可；codegen-units = 1 会让首次构建慢数倍，收益接近零。
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# 2D Rig 的软件光栅化逐像素运算：调试构建也按 O3 编译，否则一帧要几百毫秒
+[profile.dev.package.silky_rig]
+opt-level = 3
+debug = false
+
+# 界面每帧都跑（布局、整形、绘制）：调试构建也按 O3 编译，否则抽屉首次打开一帧要二十多毫秒
+[profile.dev.package.silky_flat]
+opt-level = 3
+debug = false
+
+# 噪声贴图、山脊线在 CPU 上算，调试构建也要快
+[profile.dev.package.silky_sky]
+opt-level = 3
+debug = false
+
+[profile.dev.build-override]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "debuginfo"      # 保留符号名，崩溃时至少有可读回溯
+panic = "abort"
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

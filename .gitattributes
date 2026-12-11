@@ -1,0 +1,4 @@
+# GitHub 语言统计只算 Rust 和 WGSL（脚本、Android Java 壳等不计入；文件照常显示、高亮）
+* linguist-detectable=false
+*.rs linguist-detectable=true
+*.wgsl linguist-detectable=true
