@@ -245,14 +245,18 @@ impl ChatRoot {
             w.chat.save_now(&mut w.store);
             w.store.write_now();
         });
-        if !crate::MOBILE {
-            // 手机启动时不栅格化屏外抽屉的文字。
+        {
+            // 两侧错开预热，手机上只在前台做，避免恢复时集中补画。
             let post = fx.post();
             fx.spawn(async move {
                 silky_flat::Timer::after(WARM_SETTINGS_AFTER).await;
-                post.send(|w: &mut Self, _| w.warm_settings = true);
+                post.send(|w: &mut Self, fx| {
+                    w.warm_settings = !crate::MOBILE || fx.pane().is_active();
+                });
                 silky_flat::Timer::after(WARM_HISTORY_AFTER).await;
-                post.send(|w: &mut Self, _| w.warm_history = true);
+                post.send(|w: &mut Self, fx| {
+                    w.warm_history = !crate::MOBILE || fx.pane().is_active();
+                });
             })
             .detach();
         }

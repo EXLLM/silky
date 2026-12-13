@@ -9,6 +9,9 @@ authors.workspace = true
 workspace = ".."
 description = "Silky Chat：直接建在 wgpu 上的版本（界面见 crates/silky_flat）"
 
+[features]
+elastic-lift = []
+
 [lib]
 name = "silky_chat"
 path = "src/lib.rs"

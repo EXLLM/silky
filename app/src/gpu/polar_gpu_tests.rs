@@ -46,7 +46,7 @@ fn uniform_buffer(g: &Gpu, u: &OpticUniform) -> wgpu::Buffer {
 /// 跑 polar_test.wgsl 的一个入口：binding 0 为参数，其余按 (binding, 数据) 给的只读存储，结果在 binding 2，读回 n 个 vec4
 fn run(g: &Gpu, p: &OpticPipeline, entry: &str, u: &OpticUniform, inputs: &[(u32, &[u8])], n: usize) -> Vec<[f32; 4]> {
     use wgpu::util::DeviceExt;
-    let module = join(&[&COMMON, &POLAR, &TEST]).module(&g.device, "polar_test");
+    let module = join(&[&COMMON, &super::super::super::GLASS_FIELD, &POLAR, &TEST]).module(&g.device, "polar_test");
     let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
     let ubuf = uniform_buffer(g, u);
     let bufs: Vec<(u32, wgpu::Buffer)> = inputs.iter().map(|(b, data)| {
@@ -676,7 +676,7 @@ fn liquid(g: &Gpu, s: &GlassSettings, (w, h): (u32, u32), (hw, hh): (f32, f32), 
     let mut u = liquid_uniform(w, h, hw, hh, 24.0);
     u.optics = [s.ior, s.abbe, s.thickness, s.bevel];
     u.look[0] = 0.0;
-    let p = Pipeline::new(&g.device, FORMAT);
+    let p = Pipeline::new(&g.device, FORMAT, FieldMode::for_count(u.count as usize));
     p.write_spectrum(&g.queue);
     let backdrop = texture(g, w, h, bg, wgpu::TextureUsages::TEXTURE_BINDING);
     let target = texture(g, w, h, bg, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
@@ -692,7 +692,7 @@ fn liquid(g: &Gpu, s: &GlassSettings, (w, h): (u32, u32), (hw, hh): (f32, f32), 
     use wgpu::util::DeviceExt;
     let ubuf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
     let (group, pipeline) = match &map {
-        Some(m) => PolarPipes::new(&g.device, FORMAT).bind(&g.device, &p, &ubuf, [&view, &p.flat, &p.flat], m, None, false),
+        Some(m) => PolarPipes::new(&g.device, FORMAT, p.mode).bind(&g.device, &p, &ubuf, [&view, &p.flat, &p.flat], m, None, false),
         None => {
             let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.layout, entries: &p.entries(&ubuf, [&view, &p.flat, &p.flat]) });
             (group, p.pipeline.clone())

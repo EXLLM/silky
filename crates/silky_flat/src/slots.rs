@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::motion::Live;
 use crate::rise::{Gauge, Layout};
-use crate::solve::{CacheKey, Inputs};
+use crate::solve::{CacheKey, Inputs, Plan};
 use crate::text::{GlyphRun, Laid, Shaped};
 
 /// 累计的样子：挪开多少（逻辑像素）、多不透明、多糊
@@ -68,6 +68,7 @@ pub(crate) struct Slots {
     /// 排过、还没摆
     pub touched: Vec<bool>,
     pub placed: Vec<bool>,
+    pub plan: Vec<Plan>,
     pub perf: Vec<Option<(Inputs, Size<f32>)>>,
     pub cache: Vec<SmallVec<[(CacheKey, Size<f32>); 6]>>,
     /// 伸缩途中定下的高度（NaN 没有）
@@ -115,6 +116,7 @@ impl Slots {
         self.out[i] = Rect::default();
         self.touched[i] = true;
         self.placed[i] = false;
+        self.plan[i] = Plan::default();
         self.perf[i] = None;
         self.cache[i].clear();
         self.height[i] = f32::NAN;
@@ -142,6 +144,7 @@ impl Slots {
         self.out.push(Rect::default());
         self.touched.push(true);
         self.placed.push(false);
+        self.plan.push(Plan::default());
         self.perf.push(None);
         self.cache.push(SmallVec::new());
         self.height.push(f32::NAN);

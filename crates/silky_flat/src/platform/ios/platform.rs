@@ -139,17 +139,20 @@ impl IosState {
 
     pub(crate) fn request_frame(&self) {
         if let Some(link) = self.display_link.borrow().as_ref() {
-            link.resume();
+            link.request_frame();
         }
     }
 
-    /// 一次 CADisplayLink 回调：先停下，界面要下一帧时会再请求
+    /// 连续出帧时不反复暂停 CADisplayLink，画完没有后续请求再停下。
     pub(crate) fn on_vsync(&self) {
         if let Some(link) = self.display_link.borrow().as_ref() {
-            link.pause();
+            link.begin_frame();
         }
         if let Some(pane) = self.pane() {
             pane.run_frame();
+        }
+        if let Some(link) = self.display_link.borrow().as_ref() {
+            link.end_frame();
         }
     }
 

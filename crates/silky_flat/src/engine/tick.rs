@@ -1,14 +1,18 @@
 //! 动：时间过去时推进各种动画（滑动、条、弹簧、滚动条）。
 
+use std::rc::Rc;
+
 use crate::flat::*;
 use crate::*;
 use smallvec::SmallVec;
 
 use crate::frame::*;
+use crate::fx::press_bounce;
 use crate::reflect::Reflect;
 use crate::ui::{STRIP_BOUNCE, STRIP_DRAWER, STRIP_DRIVEN, STRIP_FADES, STRIP_HITS, STRIP_HOME, STRIP_KICKS, STRIP_LINK, STRIP_PICK, STRIP_SLIDES, STRIP_SOFT_ENTRY};
 
 use super::*;
+use super::paint::solid_linked_bar;
 
 impl<A: 'static> Engine<A> {
     /// 时间走到 now：推进动画
@@ -281,11 +285,11 @@ impl<A: 'static> Engine<A> {
             let driven = row.extra & STRIP_DRIVEN != 0;
             let linked = row.extra & STRIP_LINK != 0 && pick == 0 && !driven && !row.is(flag::MARK) && !TOUCH;
             let soft_entry = row.extra & STRIP_SOFT_ENTRY != 0;
-            // 抽屉式出现、离开（Rest::drawer，写了 link 的也是）
-            let drawer = !soft_entry && (linked || row.extra & STRIP_DRAWER != 0 && !row.is(flag::MARK));
+            // 明确指定抽屉时保留展开方向，也可以同时启用柔和的显隐。
+            let drawer = linked && !soft_entry || row.extra & STRIP_DRAWER != 0 && !row.is(flag::MARK);
             let tall = if row.num[1] > 0.0 { row.num[1] * self.scale } else { pitch };
-            let previous = self.bars.get(&at).copied();
-            let mut bar = previous.unwrap_or_default();
+            let previous_kicks = self.bars.get(&at).map(|b| b.kicks);
+            let mut bar = self.bars.get(&at).cloned().unwrap_or_default();
             // 抽屉式的离开时往下滑出去（见下），滑完了才算不亮
             if drawer && bar.vis.to > 0.0 && bar.rect[Bar::DRAWER].to == 0.0 && bar.rect[Bar::DRAWER].eval(now, BAR_OMEGA).0 < 0.5 {
                 bar.hide();
@@ -340,9 +344,10 @@ impl<A: 'static> Engine<A> {
                     let led = if linked { bar.relay.take() } else { None };
                     if let Some(lead) = led.filter(|l| self.bars.get(l).is_some_and(|l| l.relay.is_none())) {
                         (fresh, bar.flying) = (false, true);
+                        bar.shadow = self.bar_shadow_turn(lead, &row);
                         self.hand_over(lead, at, false);
                     } else if linked && (fresh || stayed) && let Some((from, off, same)) = self.donor(i, area, r, &bar, stayed) {
-                        let d = self.bars[&from];
+                        let d = &self.bars[&from];
                         for (k, c) in bar.rect.iter_mut().enumerate() {
                             *c = d.rect[k].shifted(if k < 2 { off[k] } else { 0.0 });
                         }
@@ -356,6 +361,7 @@ impl<A: 'static> Engine<A> {
                             bar.vis = d.vis;
                         }
                         (fresh, bar.seen, bar.flying) = (false, true, !same);
+                        bar.shadow = self.bar_shadow_turn(from, &row);
                         self.hand_over(from, at, same);
                     }
                     if linked {
@@ -391,10 +397,6 @@ impl<A: 'static> Engine<A> {
                             s.glide(v, now, BAR_OMEGA);
                         }
                     }
-                    if fresh && soft_entry && chosen.is_none() {
-                        bar.rect[1].snap(to[1] - 5.0 * self.scale);
-                        bar.rect[1].glide(to[1], now, BAR_OMEGA);
-                    }
                     // 入场（Rest::drawer，写了 link 的也是）：没有条可接的像抽屉一样从这一行的顶上往下抽出来（高从 0 长到整行），不在原地淡入
                     if fresh && drawer {
                         bar.rect[Bar::DRAWER].snap(0.0);
@@ -418,6 +420,8 @@ impl<A: 'static> Engine<A> {
                 // 写了 link 的光标离开时先在原处亮一会儿（LINK_HOLD）：光标穿过框与框之间的空隙、小标题落到别的框里时还亮着，接得上交接。
                 // 光标走远了（LINK_REACH 外）、离开窗口的当场收。抽屉式的不淡出：底边不动、往下滑出去（见 Bar::tuck）
                 Some(None) if bar.relay.is_none() => {
+                    // 目标消失时忘掉选中的行号；同一行号回来时也要重新亮起。
+                    bar.chosen = 0;
                     let near = linked && bar.vis.to > 0.0 && cursor.is_some_and(|p| {
                         let (x, y) = (area[0] + bar.left(now).0 + bar.rect[2].to * 0.5, area[1] + bar.rect[1].eval(now, BAR_OMEGA).0 + bar.rect[3].to * 0.5);
                         (p.x - x).hypot(p.y - y) < LINK_REACH * self.scale
@@ -434,7 +438,7 @@ impl<A: 'static> Engine<A> {
                 _ => {}
             }
             let kicks = row.extra >> STRIP_KICKS & 3;
-            let kicked = previous.is_some_and(|b| b.kicks != kicks) || (row.extra & STRIP_BOUNCE != 0 && changed);
+            let kicked = previous_kicks.is_some_and(|old| old != kicks) || (row.extra & STRIP_BOUNCE != 0 && changed);
             if kicked && let Some(n) = pick.checked_sub(1).filter(|_| bar.seen) {
                 if pitch > 0.0 {
                     bar.press = Some((now, Point::new(area[2] * 0.5, n as f32 * pitch + tall * 0.5)));
@@ -443,13 +447,27 @@ impl<A: 'static> Engine<A> {
                 }
             }
             bar.kicks = kicks;
-            if bar.press.is_some_and(|(t, _)| bounce((now - t) as f32).is_none()) {
+            if bar.press.is_some_and(|(t, _)| press_bounce((now - t) as f32).is_none()) {
                 bar.press = None;
+            }
+            if bar.shadow.as_ref().is_some_and(|s| s.done(now)) {
+                bar.shadow = None;
             }
             (bar.live, bar.over) = (true, inside);
             self.bars.insert(at, bar);
         }
         self.relay_bars();
+    }
+
+    fn bar_shadow_turn(&self, from: u32, to: &Row) -> Option<Rc<BarShadowTurn>> {
+        let source = self.cur.rows.get(*self.row_of.get(from as usize)? as usize)?;
+        if !(solid_linked_bar(source) && solid_linked_bar(to)) {
+            return None;
+        }
+        let donor = self.bars.get(&from)?;
+        let from: SmallVec<[_; 2]> = (0..self.linked_shadows).filter_map(|i| self.bar_shadow(source, donor.shadow.as_deref(), i)).collect();
+        let to = (0..self.linked_shadows).filter_map(|i| self.bar_shadow(to, None, i));
+        from.iter().copied().ne(to).then(|| Rc::new(BarShadowTurn { from, start: self.now }))
     }
 
     /// 交接给第 i 行（栏在 area，要去屏幕上的 to）的条从哪条接手：同一层滚动里只跟光标、写了 link、自己没在跟着别人走的条，
@@ -562,7 +580,7 @@ impl<A: 'static> Engine<A> {
             let Some(lead) = self.bars.get(&at).and_then(|b| b.relay) else { continue };
             let panel = self.cur.parent[i];
             let host = self.bar_rows.iter().find(|&&j| self.slot[j as usize] == lead).map(|&j| self.cur.parent[j as usize]).filter(|&p| p != u32::MAX && panel != u32::MAX);
-            let l = self.bars.get(&lead).copied().filter(|l| l.relay.is_none() && l.moving(now));
+            let l = self.bars.get(&lead).filter(|l| l.relay.is_none() && l.moving(now)).cloned();
             let inside = |a: u32, b: u32| a > b && a < b + self.cur.rows[b as usize].len;
             let (inner, outer) = host.map_or((false, false), |h| (inside(panel, h), inside(h, panel)));
             let off = host.filter(|_| !inner).map(|p| {
@@ -582,6 +600,7 @@ impl<A: 'static> Engine<A> {
                         b.rect[0].launch(x + off[0], x + off[0], v, now);
                     }
                     (b.vis, b.press, b.hit, b.flying) = (l.vis, None, None, true);
+                    b.shadow = l.shadow;
                     if outer && let Some(l) = self.bars.get_mut(&lead) {
                         (l.veil, l.live) = (true, true);
                     }

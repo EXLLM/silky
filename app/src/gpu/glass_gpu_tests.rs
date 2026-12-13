@@ -102,7 +102,7 @@ pub(super) fn render(g: &Gpu, u: &Uniform, bg: &[[f32; 4]]) -> Vec<[u16; 4]> {
 /// 同 render，polar 时按天空算着偏振的那条管线画（着色器自己盖到拷贝上，见 glass.wgsl 的 over_backdrop）
 fn render_on(g: &Gpu, u: &Uniform, bg: &[[f32; 4]], polar: bool) -> Vec<[u16; 4]> {
     let (w, h) = (u.viewport[0] as u32, u.viewport[1] as u32);
-    let p = Pipeline::new(&g.device, FORMAT);
+    let p = Pipeline::new(&g.device, FORMAT, FieldMode::for_count(u.count as usize));
     p.write_spectrum(&g.queue);
     let backdrop = texture(g, w, h, bg, wgpu::TextureUsages::TEXTURE_BINDING);
     let target = texture(g, w, h, bg, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
@@ -225,4 +225,32 @@ fn sky_polar_glass_blends_like_hardware_and_passes_the_sky() {
     eprintln!("alpha：玻璃里 {inside}，角上 {corner}");
     assert_eq!(own[(2 * w + 2) as usize][3], f16_bits(0.3));
     assert!((0.3..0.36).contains(&inside), "玻璃里 {inside}");
+}
+
+/// 三个不同大小的圆角框共用一段倒角。换提交顺序，折射和高光应保持一致。
+#[test]
+fn three_glass_shapes_are_order_independent() {
+    let Some(g) = gpu() else { return };
+    let (w, h) = (128, 96);
+    let bg = pattern(w, h);
+    let mut u = uniform(w, h, 36.0, 18.0, 15.0);
+    u.count = 3.0;
+    u.look[2] = 20.0;
+    let rects = [[49.0, 32.0, 36.0, 18.0], [81.0, 66.0, 15.0, 15.0], [75.0, 52.0, 9.0, 12.0]];
+    let shapes = [[15.0, 1.0, 0.0, 0.0], [15.0, 0.8, 0.0, 0.0], [9.0, 0.6, 0.0, 0.0]];
+    let mut reference = None;
+    let mut worst = 0.0f32;
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        u.rects[..3].copy_from_slice(&order.map(|i| rects[i]));
+        u.shapes[..3].copy_from_slice(&order.map(|i| shapes[i]));
+        let pixels = render(&g, &u, &bg);
+        let values: Vec<_> = pixels.iter().flatten().map(|&x| half::f16::from_bits(x).to_f32()).collect();
+        assert!(values.iter().all(|x| x.is_finite()));
+        let first = reference.get_or_insert_with(|| values.clone());
+        for (a, b) in first.iter().zip(&values) {
+            worst = worst.max((a - b).abs());
+        }
+    }
+    eprintln!("three glass shapes: max channel delta {worst}");
+    assert!(worst <= 0.002);
 }

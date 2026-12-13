@@ -10,10 +10,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use silky_flat::ease::secs;
 use silky_flat::spring::{rebound_springs, Damping, Rebound, Spring};
-use silky_flat::{wall_now, Drag, DragPhase};
+use silky_flat::{input_time, Drag, DragPhase};
 
+use crate::motion::impact::{self, Impact};
 use crate::motion::spring::now;
 
 /// 橡皮筋最多拉出去多远（px）
@@ -48,12 +48,7 @@ struct Knob {
     held: bool,
     /// 拖着时圆点偏多少
     hand: Spring,
-    /// 手上一次在哪（px，轨道左端起）、墙上的时间（秒）
-    last: (f32, f64),
-    /// 手速（px/s）
-    speed: f32,
-    /// 上一次拖到了头外
-    out: bool,
+    impact: Impact,
     fall: Option<Fall>,
 }
 
@@ -88,30 +83,22 @@ pub(super) fn drag(id: u64, d: Drag) {
     if width <= 0.0 {
         return;
     }
-    let (t, wall) = (now(), secs(wall_now()));
+    let (t, event) = (now(), input_time());
     let x = d.at.x * width;
+    if !x.is_finite() { return; }
     let over = x - x.clamp(0.0, width);
     KNOBS.with_borrow_mut(|m| match d.phase {
         DragPhase::Start => {
             // 圆点照不开物理一样直接到按下的地方（还在回弹的也是）；按在头外的被橡皮筋拉出去一段
             let mut hand = Spring::rest(0.0, HELD_W, Damping::Fixed(HELD_Z), 0.05);
             hand.aim(rubber(over), t);
-            m.insert(id, Knob { held: true, hand, last: (x, wall), speed: 0.0, out: over != 0.0, fall: None });
+            m.insert(id, Knob { held: true, hand, impact: Impact::new(event, x, width), fall: None });
         }
         DragPhase::Move => {
             let Some(k) = m.get_mut(&id) else { return };
-            let dt = (wall - k.last.1) as f32;
-            if dt > 0.002 {
-                let v = (x - k.last.0) / dt;
-                k.speed = if dt > 0.1 { v } else { k.speed * 0.4 + v * 0.6 };
-                k.last = (x, wall);
-            }
+            let dv = k.impact.sample(event, x, width, GIVE, HIT_MAX);
             k.hand.aim(rubber(over), t);
-            // 撞上头：手往外的速度带进去，压深一点再被顶回来
-            if over != 0.0 && !k.out && k.speed * over > 0.0 {
-                k.hand.kick((k.speed * GIVE).clamp(-HIT_MAX, HIT_MAX), t);
-            }
-            k.out = over != 0.0;
+            impact::kick(&mut k.hand, t, dv, REACH);
         }
         DragPhase::End => {
             let Some(k) = m.get_mut(&id) else { return };

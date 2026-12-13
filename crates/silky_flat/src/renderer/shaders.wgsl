@@ -845,8 +845,9 @@ fn shade(v: V, p: vec2<f32>) -> vec4<f32> {
         case 1: {
             // 挖空的（border：外扩的距离、within 的圆角、挪开的 dx、dy）：元素里面不用再算阴影
             var hole = 1.0;
-            if (v.params.z > 0.5) {
-                hole = outside_box(p, v.bounds, v.radii, v.border.x, v.border.zw);
+            if (v.params.z > 0.0) {
+                let outside = outside_box(p, v.bounds, v.radii, v.border.x, v.border.zw);
+                hole = mix(1.0, outside, v.params.z);
                 if (hole <= 0.0) {
                     return vec4<f32>(0.0);
                 }

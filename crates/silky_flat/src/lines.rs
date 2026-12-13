@@ -255,7 +255,7 @@ impl Show {
 
         // 光标画在打字动画此刻的位置：贴着正在滑入的字一起前进，而不是先一步跳到终点。滚动跟随、候选框仍用逻辑位置
         let at = para.at(self.cursor);
-        let vis = self.follow(&para, now).map(|(p0, x)| Point::new(x.clamp(0.0, p0.x.max(0.0)), p0.y));
+        let vis = self.follow(now).map(|(p0, x)| Point::new(x.clamp(0.0, p0.x.max(0.0)), p0.y));
         // 删除：光标贴着正往回退的字的右缘，与它一同退到删除处。跨行时先留在还没退完的那一行上
         let vis = match self.trail_exit.then(|| self.rise.exit_tip(self.cursor, now, fs)).flatten() {
             Some((dx, dy)) => Point::new(at.x + dx.0, vis.unwrap_or(at).y + dy.0),

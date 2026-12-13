@@ -386,16 +386,30 @@ impl Spring {
         let mut lo = (self.d0.abs() >= thr).then_some(0.0);
         let mut hi = f64::INFINITY;
         let under = self.damping != Damping::Smooth && self.z < 1.0;
-        for t in self.turns().take(100_000) {
-            if x(t).abs() >= thr {
-                (lo, hi) = (Some(t), f64::INFINITY);
-            } else {
-                if lo.is_some() && hi.is_infinite() {
-                    hi = t;
+        if under {
+            // 相邻极值相隔 π/q，绝对值每次乘 exp(−ζωπ/q)。从第一个极值直接跳到最后一个超限峰。
+            let first = self.turns().next().unwrap();
+            let amplitude = x(first).abs();
+            hi = first;
+            if amplitude >= thr {
+                let half = std::f64::consts::PI / (self.w * ((1.0 - self.z) * (1.0 + self.z)).sqrt());
+                let n = ((amplitude / thr).ln() / (self.z * self.w * half)).floor();
+                let mut peak = first + n * half;
+                // 对数恰好落在整数附近时，按实际峰值修正一格。
+                if n > 0.0 && x(peak).abs() < thr {
+                    peak -= half;
+                } else if x(peak + half).abs() >= thr {
+                    peak += half;
                 }
-                // 欠阻尼的极值一个比一个小：这一个不超出，后面的都不会
-                if under {
-                    break;
+                lo = Some(peak);
+                hi = peak + half;
+            }
+        } else {
+            for t in self.turns() {
+                if x(t).abs() >= thr {
+                    (lo, hi) = (Some(t), f64::INFINITY);
+                } else if lo.is_some() && hi.is_infinite() {
+                    hi = t;
                 }
             }
         }
@@ -424,7 +438,7 @@ impl Spring {
             } else {
                 b = t;
             }
-            if b - a <= 1e-9 * (1.0 + b) {
+            if b - a <= 1e-9 + 4.0 * f64::EPSILON * b {
                 break;
             }
             let n = t - f / (u * side);
@@ -512,6 +526,17 @@ mod tests {
             assert_eq!(s.at(t), (x0, v0), "{damping:?}：换目标那一刻位置、速度不变");
             assert_eq!(s.at(t + 10.0), (-50.0, 0.0));
         }
+    }
+
+    #[test]
+    fn weak_damping_finds_the_last_peak_beyond_the_old_iteration_limit() {
+        let mut s = Spring::rest(0.0, 10.0, Damping::Fixed(1e-6), 0.01);
+        s.launch(1.0, 0.0, 0.0, 0.0);
+        let half = std::f64::consts::PI / (s.w * (1.0 - s.z * s.z).sqrt());
+        let n = (-s.eps.ln() / (s.z * s.w * half)).floor();
+        assert!(n > 100_000.0);
+        assert!((n * half..(n + 1.0) * half).contains(&s.settle()));
+        assert!((s.free(s.settle()).0.abs() - s.eps).abs() < 1e-10);
     }
 
     /// 停稳的时刻：之后一直在门限以内（恰好在目标上），之前最后一次还在门限外

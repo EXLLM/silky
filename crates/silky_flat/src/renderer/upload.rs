@@ -10,8 +10,9 @@ use super::*;
 
 impl Renderer {
     /// 把字形贴图集里新增的块传上去；页面加倍时重建贴图、拷贝旧内容
-    pub(super) fn upload_atlas(&mut self, atlas: &mut GlyphAtlas) {
+    pub(super) fn upload_atlas(&mut self, atlas: &mut GlyphAtlas) -> bool {
         let device = self.gpu.device.clone();
+        let written = !atlas.mono.pending.is_empty() || !atlas.color.pending.is_empty();
         let mut regroup = false;
         for (page, gpu, format, bpp, label) in [
             (&mut atlas.mono, &mut self.mono, wgpu::TextureFormat::R8Unorm, 1u32, "mono_atlas"),
@@ -50,6 +51,7 @@ impl Renderer {
         if regroup {
             self.atlas_group = Self::atlas_group(&device, &self.atlas_layout, &self.mono, &self.color, &self.sampler);
         }
+        written || regroup
     }
 
     pub(super) fn upload_images(&mut self, encoder: &mut wgpu::CommandEncoder, images: &[Arc<Bitmap>], now: Instant) {
@@ -95,7 +97,7 @@ impl Renderer {
                 layout: &self.aux_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
             });
-            self.images.insert(img.id, ImageTex { view, group, size: [w, h], last_used: now });
+            self.images.insert(img.id, ImageTex { view, group, last_used: now });
         }
     }
 

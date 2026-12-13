@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use silky_shader::{wgsl, Wgsl};
+use smallvec::SmallVec;
 
 use crate::scene::{BlurSource, BlurSprite};
 use crate::pane::fast_ceil;
@@ -150,6 +151,9 @@ pub(crate) struct BlurRenderer {
     order: Vec<usize>,
     pass: Vec<PassInstance>,
     draws: Vec<DrawInstance>,
+    /// 暂存贴图里现有的卷积结果：滑动、裁切和淡化变化时只重传合成实例。
+    cached_pass: Vec<PassInstance>,
+    cached_sources: SmallVec<[(Option<wgpu::TextureView>, Range<u32>); 4]>,
 }
 
 /// 暂存贴图（水平一遍写 A，竖直一遍写 B）与读它们的绑定：只增不减，稳定的动画每帧接着用
@@ -336,10 +340,16 @@ impl BlurRenderer {
             order: Vec::new(),
             pass: Vec::new(),
             draws: Vec::new(),
+            cached_pass: Vec::new(),
+            cached_sources: SmallVec::new(),
         }
     }
 
-    /// 把这一帧的精灵模糊进暂存贴图，写好它们的绘制实例。source 给出各源贴图（及其尺寸）
+    /// 字形源贴图写入了新像素，即使卷积的参数没有变也要重新计算。
+    pub(crate) fn atlas_written(&mut self) {
+        self.cached_pass.clear();
+    }
+
     /// 放掉暂存贴图与实例缓冲（见 Renderer::trim）
     pub(crate) fn trim(&mut self) {
         self.scratch = None;
@@ -351,15 +361,18 @@ impl BlurRenderer {
         self.order = Vec::new();
         self.pass = Vec::new();
         self.draws = Vec::new();
+        self.cached_pass = Vec::new();
+        self.cached_sources = SmallVec::new();
     }
 
+    /// 把这一帧的精灵模糊进暂存贴图，写好它们的绘制实例。source 给出各源贴图。
     pub(crate) fn prepare<'v>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         sprites: &[BlurSprite],
-        source: impl Fn(Src) -> Option<(&'v wgpu::TextureView, [u32; 2])>,
+        source: impl Fn(Src) -> Option<&'v wgpu::TextureView>,
     ) {
         self.ready = !sprites.is_empty();
         if !self.ready {
@@ -452,7 +465,7 @@ impl BlurRenderer {
         });
         let mut pass = std::mem::take(&mut self.pass);
         pass.clear();
-        let mut groups: Vec<(Src, Range<u32>)> = Vec::new();
+        let mut groups: SmallVec<[(Src, Range<u32>); 4]> = SmallVec::new();
         for &i in &order {
             let p = plans[i].as_ref().expect("filtered");
             let at = pass.len() as u32;
@@ -514,14 +527,18 @@ impl BlurRenderer {
 
         let pass_bytes: &[u8] = bytemuck::cast_slice(&pass);
         let draw_bytes: &[u8] = bytemuck::cast_slice(&draws);
-        if !pass_bytes.is_empty() {
-            instance_buffer(device, &mut self.pass_instances, pass_bytes, "blur_pass_instances");
-            queue.write_buffer(self.pass_instances.as_ref().expect("created"), 0, pass_bytes);
-        }
         instance_buffer(device, &mut self.draw_instances, draw_bytes, "blur_draw_instances");
         queue.write_buffer(self.draw_instances.as_ref().expect("created"), 0, draw_bytes);
 
-        if let Some(instances) = self.pass_instances.as_ref().filter(|_| !pass.is_empty()) {
+        let cached = pass_bytes == bytemuck::cast_slice::<_, u8>(&self.cached_pass)
+            && self.cached_sources.len() == groups.len()
+            && self.cached_sources.iter().zip(&groups).all(|((view, cached_range), (src, range))| {
+                cached_range == range && view.as_ref() == source(*src)
+            });
+        if !pass.is_empty() && !cached {
+            instance_buffer(device, &mut self.pass_instances, pass_bytes, "blur_pass_instances");
+            let instances = self.pass_instances.as_ref().expect("created");
+            queue.write_buffer(instances, 0, pass_bytes);
             let stride = std::mem::size_of::<PassInstance>() as u64;
             let slice = |range: Range<u32>| instances.slice(u64::from(range.start) * stride..u64::from(range.end) * stride);
             {
@@ -529,7 +546,7 @@ impl BlurRenderer {
                 rpass.set_pipeline(&self.h_pipeline);
                 for (src, range) in &groups {
                     // 源贴图已经没了（过时的绘制）：跳过
-                    let Some((view, _)) = source(*src) else { continue };
+                    let Some(view) = source(*src) else { continue };
                     if !self.src_groups.iter().any(|(v, _)| v == view) {
                         if self.src_groups.len() >= MAX_SRC_GROUPS {
                             self.src_groups.remove(0);
@@ -549,6 +566,9 @@ impl BlurRenderer {
                 rpass.set_vertex_buffer(0, slice(v_start..v_end));
                 rpass.draw(0..4, 0..v_end - v_start);
             }
+            std::mem::swap(&mut self.cached_pass, &mut pass);
+            self.cached_sources.clear();
+            self.cached_sources.extend(groups.into_iter().map(|(src, range)| (source(src).cloned(), range)));
         }
         self.plans = plans;
         self.order = order;
@@ -576,5 +596,72 @@ impl BlurRenderer {
         pass.set_bind_group(1, &scratch.draw_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(u64::from(range.start) * stride..u64::from(range.end) * stride));
         pass.draw(0..4, 0..range.len() as u32);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::*;
+    use crate::atlas::{GlyphAtlas, Upload};
+    use crate::geometry::{Point, Rect, Size};
+    use crate::renderer::{DrawOutcome, Renderer};
+    use crate::scene::Scene;
+    use crate::sway::NodeGpu;
+
+    #[test]
+    fn moving_and_fading_sprites_reuse_blur_until_the_atlas_changes() {
+        let _gpu = crate::check::gpu();
+        let size = [64, 48];
+        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL);
+        let mut renderer = match Renderer::new(&mut None, None, size, backends, false) {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                eprintln!("skip blur readback: {e:#}");
+                return;
+            }
+        };
+        let mut atlas = GlyphAtlas::new();
+        let upload = |value| Upload { x: 0, y: 0, w: 8, h: 8, data: vec![value; 64] };
+        atlas.mono.pending.push(upload(255));
+        let mut scene = Scene::default();
+        scene.push_blurred(BlurSprite {
+            sprite_bounds: Rect::new(Point::new(16.0, 16.0), Size::new(8.0, 8.0)),
+            bounds: Rect::new(Point::new(8.0, 8.0), Size::new(24.0, 24.0)),
+            clip: [0.0, 0.0, 64.0, 48.0],
+            color: [1.0; 4],
+            sigma: [2.0; 2],
+            gain: 1.0,
+            fade: [1.0; 2],
+            edge: [0.0; 4],
+            node: 0,
+            source: BlurSource::Atlas { color: false, tile: [0, 0, 8, 8] },
+        });
+        let draw = |renderer: &mut Renderer, scene: &mut Scene, atlas: &mut GlyphAtlas| {
+            renderer.forget_painted();
+            assert!(matches!(
+                renderer.draw(scene, &[NodeGpu::ROOT], std::time::Instant::now(), atlas, crate::Srgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, false, false, || {}),
+                DrawOutcome::Presented
+            ));
+            renderer.read_offscreen().unwrap().2
+        };
+
+        let first = draw(&mut renderer, &mut scene, &mut atlas);
+        let cached = renderer.blur.cached_pass.as_ptr();
+        let sprite = &mut scene.blurred[0];
+        sprite.bounds.x += 12.0;
+        sprite.sprite_bounds.x += 12.0;
+        sprite.color[3] = 0.5;
+        let moved = draw(&mut renderer, &mut scene, &mut atlas);
+        assert_eq!(renderer.blur.cached_pass.as_ptr(), cached);
+        assert_ne!(moved, first);
+        renderer.blur.atlas_written();
+        assert_eq!(moved, draw(&mut renderer, &mut scene, &mut atlas));
+
+        scene.blurred[0].sigma = [3.0; 2];
+        let wider = draw(&mut renderer, &mut scene, &mut atlas);
+        assert_ne!(moved, wider);
+
+        atlas.mono.pending.push(upload(0));
+        assert_ne!(wider, draw(&mut renderer, &mut scene, &mut atlas));
     }
 }

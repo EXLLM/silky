@@ -7,5 +7,9 @@
 //! - `scroll`：消息列表与各抽屉共用的滚动物理（惯性、橡皮筋、回弹）
 
 pub(crate) mod clock;
+pub(crate) mod contact;
+pub(crate) mod impact;
+#[cfg(feature = "elastic-lift")]
+pub(crate) mod deform;
 pub(crate) mod scroll;
 pub(crate) mod spring;

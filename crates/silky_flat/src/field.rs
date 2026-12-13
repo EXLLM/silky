@@ -561,20 +561,8 @@ impl Show {
     }
 
     /// 光标贴着入场中的字走：所在行的起处与已写出文字的右缘（取最右者，光标只进不退），见 RiseCache::caret_follow。
-    /// 折到另一行的字不算：它们的 x 与这一行无关
-    pub(crate) fn follow(&self, para: &Para, now: f64) -> Option<(Point<f32>, f32)> {
-        let chain = self.rise.caret_follow(self.cursor, now, Px(self.look.ty.size))?;
-        let (&(a0, dx0), rest) = chain.split_first()?;
-        let p0 = para.at(a0);
-        let mut x = p0.x + dx0.0;
-        for &(at, dx) in rest {
-            let p = para.at(at);
-            if (p.y - p0.y).abs() >= 0.5 {
-                break;
-            }
-            x = x.max(p.x + dx.0);
-        }
-        Some((p0, x))
+    pub(crate) fn follow(&self, now: f64) -> Option<(Point<f32>, f32)> {
+        self.rise.caret_follow(self.cursor, now, Px(self.look.ty.size))
     }
 
     /// 逐字画。b 是那一行的位置
@@ -603,7 +591,7 @@ impl Show {
 
         // 光标的视觉位置：贴着正在滑入的字一起前进，而不是先一步跳到终点
         let (start, at) = (para.at(0).x, para.at(self.cursor).x);
-        let x = self.follow(&para, now).map_or(at, |(p0, x)| x.clamp(start.min(p0.x), start.max(p0.x)));
+        let x = self.follow(now).map_or(at, |(p0, x)| x.clamp(start.min(p0.x), start.max(p0.x)));
         // 退格删除：光标贴着正往回退的字的右缘，与它一同退到删除处
         let x = match self.trail_exit.then(|| self.rise.exit_front(self.cursor, now, fs)).flatten() {
             Some(d) => at + d.0,
@@ -667,6 +655,7 @@ impl Show {
     /// 还有在动的（hint_on 是提示该不该显着）
     pub(crate) fn stirring(&self, hint_on: bool, now: f64) -> bool {
         !self.rise.settled(now)
+            || (self.marked.is_some() && self.rise.composing_before_text(now))
             || self.select.animating(now)
             || !self.glow.done(now)
             || !self.hint.done(now)

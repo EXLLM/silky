@@ -490,8 +490,6 @@ This solution is $C^\infty$ continuous on both sides of $\zeta=1$ and time-invar
 | **silky `respond` critically damped** | **3.17** | Single `exp` scalar optimization, **even faster than RK4** |
 | **silky `respond` underdamped** | **8.53** | `exp` + `sincos` hardware instruction parallelization |
 | **silky `respond` overdamped** | **9.81** | Dual characteristic root evaluation and `exp_m1` preventing catastrophic cancellation |
-| **rune `sample` critically damped (on-the-fly coeffs)** | 7.96 | Evaluated on the fly without pre-cached coefficients |
-| **rune `sample` underdamped (on-the-fly coeffs)** | 17.90 | Evaluates trig functions and discriminant on the fly |
 
 ##### 7. Two-Stage Spring for Scroll Following (`max_s` ω22 → `pos` ω16, leading `FOLLOW_LEAD`, with landing): Content Grows Once by $H$, Max Difference vs. 1920Hz Limit Solution Across Framerates
 

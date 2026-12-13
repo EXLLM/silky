@@ -161,6 +161,14 @@ pub(in crate::view) enum Release {
 
 pub(in crate::view) struct BarDrag {
     phase: Phase,
+    #[cfg(feature = "elastic-lift")]
+    lifted: Option<Instant>,
+    #[cfg(feature = "elastic-lift")]
+    release_rate: f32,
+    #[cfg(feature = "elastic-lift")]
+    stretch: Spring,
+    #[cfg(feature = "elastic-lift")]
+    previous_velocity: (f32, f32),
     /// 新的设置按钮从右边滑进顶栏：(出发的时刻, 出发时在窗口外多远)
     refill: Option<(Instant, f32)>,
     /// 没按满就松手：(松手的时刻, 那时图标蓝到几分)
@@ -238,7 +246,16 @@ fn clamp_into(p: Point<Px>, b: Rect<Px>, m: Size<Px>) -> Point<Px> {
 
 impl BarDrag {
     pub(in crate::view) fn new() -> Self {
-        Self { phase: Phase::Idle, refill: None, drain: None, over: Fade::rest(0.0), over_stop: Fade::rest(0.0), swallow: false, last: None, trail: [VelocityTracker::new(), VelocityTracker::new()], ink_for: std::cell::Cell::new(None) }
+        Self {
+            #[cfg(feature = "elastic-lift")]
+            lifted: None,
+            #[cfg(feature = "elastic-lift")]
+            release_rate: 0.0,
+            #[cfg(feature = "elastic-lift")]
+            stretch: Spring::rest(0., 52., Damping::Critical, 1e-6),
+            #[cfg(feature = "elastic-lift")]
+            previous_velocity: (0., 0.),
+            phase: Phase::Idle, refill: None, drain: None, over: Fade::rest(0.0), over_stop: Fade::rest(0.0), swallow: false, last: None, trail: [VelocityTracker::new(), VelocityTracker::new()], ink_for: std::cell::Cell::new(None) }
     }
 
     /// 设置按钮被按下：home 是它此刻在顶栏上的位置。正在融合、飞回时不接
@@ -301,6 +318,18 @@ impl BarDrag {
         };
         let t = track_secs(now);
         let block = self.block(home, x.value(t), y.value(t), t0, now);
+        #[cfg(feature = "elastic-lift")]
+        {
+            // 改变目标而保持应变和应变速度，松手不再施加外力。
+            self.stretch.aim(0., t);
+            // 采样同一解析轨迹的前 1 ms，包含悬停鼓起，不依赖上一帧的时间。
+            let prev = now.checked_sub(std::time::Duration::from_millis(1)).unwrap_or(now).max(t0);
+            let dt = secs(now, prev);
+            let old = self.block(home, 0., 0., t0, prev);
+            self.release_rate = if dt > 0. && block.width.0 > 0. {
+                (block.width.0 - old.width.0) / (dt * block.width.0)
+            } else { 0. };
+        }
         // 那一块此刻的速度：绕中心缩放，中心的速度就是追着光标的弹簧的速度
         let vel = (x.velocity(t), y.velocity(t));
         let lift = ease_out(secs(now, t0) / POP_SEC);
@@ -341,6 +370,20 @@ impl BarDrag {
             let t = crate::motion::spring::since(prev, track_secs(now));
             x.aim(rx.unwrap_or(f32::from(at.x)) - f32::from(grab.x), t);
             y.aim(ry.unwrap_or(f32::from(at.y)) - f32::from(grab.y), t);
+            #[cfg(feature = "elastic-lift")]
+            {
+                // 用追踪弹簧的速度差估计平均加速度，避免直接二阶差分触点噪声。
+                let end = track_secs(now);
+                let dt = (end - prev) as f32;
+                let (vx, vy) = (x.velocity(end), y.velocity(end));
+                let (px, py) = self.previous_velocity;
+                self.previous_velocity = (vx, vy);
+                let target = if (0.0005..=0.05).contains(&dt) {
+                    let a = ((vx - px).abs() - (vy - py).abs()) / dt;
+                    0.024 * a / (24000. + a.abs())
+                } else { 0. };
+                self.stretch.aim(target, end);
+            }
         }
     }
 
@@ -368,6 +411,12 @@ impl BarDrag {
                 x.aim(f32::from(at.x - grab.x), track_secs(now));
                 y.aim(f32::from(at.y - grab.y), track_secs(now));
                 let at = *at;
+                #[cfg(feature = "elastic-lift")]
+                {
+                    self.lifted = Some(now);
+                    self.stretch = Spring::rest(0., 52., Damping::Critical, 1e-6);
+                    self.previous_velocity = (0., 0.);
+                }
                 self.phase = Phase::Dragging { grab, at, home: *home, t0: now, x, y };
                 self.trail.iter_mut().for_each(VelocityTracker::reset);
                 self.note(at, now);
@@ -465,6 +514,30 @@ impl BarDrag {
         scale_rect(r, 1.0 + LIFT_SCALE * back_out(secs(now, t0) / POP_SEC) + OVER_SCALE * over)
     }
 
+    /// 只改变绘制副本，命中、投掷和墨水仍用原矩形。
+    #[cfg(feature = "elastic-lift")]
+    fn painted_rect(&self, mut r: Rect<Px>, now: Instant, glass: bool) -> Rect<Px> {
+        let Some(start) = self.lifted else { return r };
+        let k = match self.phase {
+            Phase::Dragging { .. } => 1.0,
+            Phase::Returning { t0, from, .. } | Phase::Merging { t0, from, .. } => {
+                let t = secs(now, t0);
+                // 头 48 ms 从松手的尺寸切线平滑接回原曲线；中心仍由 Throw 控制。
+                if t < 0.048 {
+                    let blend = smootherstep(t / 0.048);
+                    let size = |a: Px, b: Px| a * ((1.0 + self.release_rate * t) * (1.0 - blend)) + b * blend;
+                    r = Rect::around(r.center(), Size::new(size(from.width, r.width), size(from.height, r.height)));
+                }
+                let duration = if matches!(self.phase, Phase::Returning { .. }) { RETURN_SEC } else { ABSORB_SEC };
+                1.0 - smootherstep(t / duration)
+            }
+            _ => return r,
+        };
+        let (u, v) = crate::motion::deform::driven(secs(now, start), POP_SEC, k, glass, self.stretch.value(track_secs(now)));
+        if (u, v) == (0.0, 0.0) { return r; }
+        Rect::around(r.center(), Size::new(r.width * (1.0 + u), r.height * (1.0 + v)))
+    }
+
     /// 拖动、融合、飞回中要画的东西，盖在整个窗口上。theme 是顶栏的配色，glass 是顶栏按钮的玻璃：
     /// 拿着的那一块与顶栏上的按钮一个样子（框和底色不变），只有图标是蓝的
     pub(in crate::view) fn write(&self, theme: &Theme, glass: Option<GlassLook>, now: Instant, ui: &mut Ui<ChatRoot>) {
@@ -510,6 +583,8 @@ impl BarDrag {
             ui.draw(&COVER, 0, move |_, w| blob(w));
         }
         if let Some((r, lift, trail, fill, ink, blue)) = block {
+            #[cfg(feature = "elastic-lift")]
+            let r = self.painted_rect(r, now, glass.is_some());
             Self::write_block(r, lift, trail, fill, ink, blue, theme, glass, ui);
         }
     }
@@ -633,6 +708,63 @@ mod tests {
         d.step(t1);
         assert_eq!(d.slot(t1).1, 1.0, "刚拿起来时顶栏的按钮还在，随后淡出");
         t1
+    }
+
+    #[cfg(feature = "elastic-lift")]
+    #[test]
+    fn acceleration_and_release_keep_size_velocity() {
+        for hz in [60., 120., 240.] {
+            for horizontal in [true, false] {
+                let mut d = BarDrag::new();
+                let start = hold(&mut d, Instant::now());
+                let base = after(start, 0.5);
+                d.step(base);
+                let r = d.block(home(), 0., 0., start, base);
+                let mut at = home().center();
+                let mut t = base;
+                let eps = 0.0002;
+                let mut prev = r;
+                for i in 1..=(hz / 20.) as usize {
+                    t = after(base, i as f32 / hz);
+                    let offset = Px(2000. * i as f32 / hz);
+                    at = home().center();
+                    if horizontal { at.x -= offset; } else { at.y += offset; }
+                    d.move_to(at, None, None, t);
+                    // 换目标后弹簧只保存新段，先采样上一段的末尾。
+                    prev = d.painted_rect(r, t - Duration::from_secs_f32(eps), true);
+                    d.step(t);
+                }
+                let now = d.painted_rect(r, t, true);
+                let strain = now.width.0 / r.width.0 - 1.;
+                println!("{hz} Hz horizontal={horizontal} strain={strain}");
+                assert!((0.001..0.025).contains(&strain.abs()));
+                assert_eq!(strain > 0., horizontal);
+                assert!((now.width.0 * now.height.0 / (r.width.0 * r.height.0) - 1.).abs() < 1e-6);
+                assert_eq!(d.release(at, None, None, 1000., t), Release::Return);
+                let next = d.painted_rect(r, after(t, eps), true);
+                for (a, b, c) in [(prev.width, now.width, next.width), (prev.height, now.height, next.height)] {
+                    let jump = ((c.0 - b.0) - (b.0 - a.0)).abs() / eps;
+                    assert!(jump < 1., "jump={jump} px/s");
+                }
+                assert_eq!(d.painted_rect(r, after(t, RETURN_SEC), true), r);
+            }
+        }
+    }
+
+    #[cfg(feature = "elastic-lift")]
+    #[test]
+    fn lift_survives_release_without_moving_center() {
+        let mut d = BarDrag::new();
+        let start = hold(&mut d, Instant::now());
+        let t = after(start, 0.03);
+        let r = d.block(home(), 960., 8., start, t);
+        let before = d.painted_rect(r, t, false);
+        assert!(before.height < r.height && before.width > r.width);
+        assert!((before.center().x.0 - r.center().x.0).abs() < 0.001);
+        assert!((before.center().y.0 - r.center().y.0).abs() < 0.001);
+        assert!(matches!(d.release(r.center(), None, None, 1000.0, t), Release::Return));
+        assert_eq!(d.painted_rect(r, t, false), before);
+        assert_eq!(d.painted_rect(r, after(start, super::POP_SEC), false), r);
     }
 
     /// 没按满就松手是普通点击：不吞掉点击、不拿起来，漫起的颜色退下去

@@ -140,14 +140,18 @@ pub(crate) fn parse_live_with(src: &str, cache: &mut LiveCache) -> Doc {
     let last = parts.len().saturating_sub(1);
     let mut blocks = Vec::new();
     let mut left = MAX_PIECES;
-    let memo = std::mem::take(&mut cache.parts);
-    // 完整的段：与上一帧同一段原文、同样的剩余块数时照搬
+    // 流式追加时完整段的顺序不变。按位置核对原文和预算，命中时保留缓存本身，只复制输出需要的块。
+    let mut complete = 0;
     let mut whole = |t: &str, left: &mut usize| -> Vec<Block> {
-        if let Some((_, before, bs, after)) = memo.iter().find(|(text, before, ..)| *before == *left && text == t) {
-            *left = *after;
-            cache.parts.push((t.to_owned(), *before, bs.clone(), *after));
-            return bs.clone();
+        let i = complete;
+        complete += 1;
+        if let Some((text, before, bs, after)) = cache.parts.get(i) {
+            if *before == *left && text == t {
+                *left = *after;
+                return bs.clone();
+            }
         }
+        cache.parts.truncate(i);
         let before = *left;
         let bs = parse_body(t, left);
         cache.parts.push((t.to_owned(), before, bs.clone(), *left));
@@ -156,14 +160,15 @@ pub(crate) fn parse_live_with(src: &str, cache: &mut LiveCache) -> Doc {
     let mut tail = None;
     for (i, part) in parts.into_iter().enumerate() {
         match part {
-            Part::Body(t) if i == last => tail = Some((stabilize_with(hold_partial_open(t), Some(&mut cache.fences)).into_owned(), false)),
+            Part::Body(t) if i == last => tail = Some((stabilize_with(hold_partial_open(t), Some(&mut cache.fences)), false)),
             Part::Think(t, closed) if i == last && !closed => {
-                tail = Some((stabilize_with(hold_partial_close(t), Some(&mut cache.fences)).into_owned(), true))
+                tail = Some((stabilize_with(hold_partial_close(t), Some(&mut cache.fences)), true))
             }
             Part::Body(t) => blocks.extend(whole(t, &mut left)),
             Part::Think(t, _) => blocks.push(Block::Think { blocks: whole(t, &mut left), open: false }),
         }
     }
+    cache.parts.truncate(complete);
     if let Some((t, think)) = tail {
         let bs = cache.tail(&t, &mut left);
         if think {

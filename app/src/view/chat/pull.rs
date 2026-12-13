@@ -545,11 +545,12 @@ pub(super) fn new_chat(geo: &Rc<Cell<Geo>>, p: &Pose, glass: Option<GlassLook>, 
             false
         });
         let [t, r, b, l] = p.pin;
-        if p.lift > 0.01 && glass.is_none() {
+        let shade = smootherstep(p.lift);
+        if shade > 0.0 && glass.is_none() {
             let shadow = ui.styled(LIFTED.pin(t, r, b, l));
             ui.node(shadow, 1, |ui| {
                 ui.shift(0.0, p.dy);
-                ui.opacity(p.lift);
+                ui.opacity(shade);
             });
         }
         let skin = ui.styled(BOX[if glass.is_some() { 0 } else { 1 + usize::from(page.bright_bar) }].pin(t, r, b, l));
@@ -563,7 +564,7 @@ pub(super) fn new_chat(geo: &Rc<Cell<Geo>>, p: &Pose, glass: Option<GlassLook>, 
                 }
             });
             if let Some(g) = glass {
-                let g = g.shadow(1.0 + LIFT_GLASS_SHADOW * p.lift);
+                let g = g.shadow(1.0 + LIFT_GLASS_SHADOW * shade);
                 ui.draw(&COVER, 0, move |d, w| paint_glass_fill(w, g, d.bounds, RADIUS));
             }
             if let Some((part, alpha)) = p.charge {

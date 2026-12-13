@@ -826,7 +826,7 @@ fn glyph(pane: &mut Pane, g: &At, o: Point<Px>, fs: f32, color: Hsl, p: WordPose
     }
     let at = Point::new(o.x + Px(g.x), o.y + Px(g.y));
     let sigma = p.sigma.max(blur);
-    let still = WordPose { sigma, ..p }.is_rest();
+    let still = WordPose { sigma, ..p }.is_rest(pane.scale_factor());
     let blur = SpriteBlur { sigma: Point::new(Px(sigma), Px(sigma)), gain: 1.0, fade: None };
     let offset = Point::new(Px(p.dx), Px(p.dy));
     let glyph = Glyph { font: g.font, id: g.glyph, size: Px(fs), ink: None };

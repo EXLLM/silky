@@ -118,6 +118,7 @@ impl ChatRoot {
 
     /// 对话抽屉的编辑卡片里删掉一个对话
     pub(super) fn history_delete(&mut self, id: u64, fx: &mut Fx<Self>) {
+        self.history.animate_delete(id, &self.store);
         self.history_card_closed(fx);
         self.delete_conversation(id, fx);
     }
@@ -774,10 +775,16 @@ impl ChatRoot {
     /// 启动之后闲下来时按抽屉的尺寸不可见地画它一帧（完全透明），之后打开时用的都是缓存。
     /// 对话抽屉也一样：对话的标题全是这个进程还没画过的字，第一次打开时一次栅格化几百个，抽屉刚要滑出来就卡住几十毫秒
     fn warm(&mut self, now: f64) -> Option<Side> {
-        if std::mem::take(&mut self.warm_settings) && !self.drawers.right.visible(now) {
+        // 打开任一侧时都别把另一侧的首次排版挤进动画帧。
+        if self.drawers.left.visible(now) || self.drawers.right.visible(now) {
+            self.warm_settings = false;
+            self.warm_history = false;
+            return None;
+        }
+        if std::mem::take(&mut self.warm_settings) {
             return Some(Side::Right);
         }
-        (std::mem::take(&mut self.warm_history) && !self.drawers.left.visible(now)).then_some(Side::Left)
+        std::mem::take(&mut self.warm_history).then_some(Side::Left)
     }
 
     /// 遮罩与两侧面板这一帧的样子，都按完全打开时的（开合的进度见 DrawerCurve）

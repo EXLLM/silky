@@ -13,6 +13,7 @@ use crate::motion::*;
 use crate::style::*;
 use crate::text::{Shaped, TextEngine};
 use crate::mix;
+use crate::ui::STRIP_SOFT_ENTRY;
 
 use super::*;
 
@@ -117,7 +118,13 @@ impl<A: 'static> Engine<A> {
         let n = &l.nodes[self.slot[i] as usize];
         let s = self.scale;
         // 停稳的亮条就是那个按钮的框
-        let on = if self.cur.rows[i].is(flag::BAR) { self.resting_on(i) } else { Some(i) };
+        let r = &self.cur.rows[i];
+        let on = if r.is(flag::BAR) {
+            let revealing = r.extra & STRIP_SOFT_ENTRY != 0 && self.bars.get(&self.slot[i]).is_some_and(|b| b.presence(self.now, true) < 1.0);
+            self.resting_on(i).filter(|_| !revealing)
+        } else {
+            Some(i)
+        };
         let b = match on {
             // 从逻辑像素算起，不经设备像素换算来回：自定义绘制拿到的框不带换算的零头
             Some(k) => {
@@ -195,7 +202,7 @@ impl<A: 'static> Engine<A> {
         let (radius, alpha) = match self.bars.get(&self.slot[i]).filter(|_| r.is(flag::BAR)) {
             Some(b) => {
                 let radius = b.rect[4].value(self.now, BAR_OMEGA, EPS_PX).max(0.0) / self.scale;
-                (radius.min(bounds.width.0.min(bounds.height.0) * 0.5), b.vis.value(self.now, BAR_VIS, EPS_VIS).clamp(0.0, 1.0))
+                (radius.min(bounds.width.0.min(bounds.height.0) * 0.5), b.presence(self.now, r.extra & STRIP_SOFT_ENTRY != 0))
             }
             None => (r.style().paint.radius, 1.0),
         };

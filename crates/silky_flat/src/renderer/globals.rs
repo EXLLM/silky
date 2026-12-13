@@ -70,7 +70,6 @@ pub(super) fn page_texture(device: &wgpu::Device, size: u32, format: wgpu::Textu
 pub(super) struct ImageTex {
     pub(super) view: wgpu::TextureView,
     pub(super) group: wgpu::BindGroup,
-    pub(super) size: [u32; 2],
     pub(super) last_used: Instant,
 }
 

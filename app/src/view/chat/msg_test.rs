@@ -900,7 +900,10 @@ fn reply_color_stays_and_highlight_clears_when_toolbar_is_clicked() {
 
         t.h.click(x, y);
         t.run(48);
-        assert_eq!(highlight_pixels(), 0, "点下后亮条消失");
+        let fading = highlight_pixels();
+        assert!(fading < ready, "点下后亮条开始淡出 {ready} → {fading}");
+        t.run(80);
+        assert_eq!(highlight_pixels(), 0, "淡出结束后亮条消失");
         let clicked = reply_fill();
         assert!(opened.into_iter().zip(clicked).all(|(a, b)| a.abs_diff(b) <= 2), "点下前后回复框底色 {opened:?} → {clicked:?}");
         t.run(2200);
@@ -1139,4 +1142,38 @@ fn pinned_list_closes_up_continuously_from_above() {
     assert!(ys.windows(2).all(|w| w[1] >= w[0] - 1e-3), "只往下补：{ys:?}");
     let stalls = (first..=last).filter(|k| !moved.contains(k)).count();
     assert!(last - first > 30 && stalls == 0, "补位途中有 {stalls} 帧没动：{ys:?}");
+}
+
+/// 离屏 120 Hz，记录每个有出帧的刷新周期在主机上的耗时（不含等待 GPU 完成）。
+#[test]
+#[ignore]
+fn streaming_frame_cost() {
+    Headless::with_virtual_time(|| {
+        let period = Duration::from_secs_f64(1.0 / 120.0);
+        let t = Test::with_refresh(1.0, (W, H), chat(), period, |_| {});
+        let id = fresh_id();
+        let i = t.with(|c, _, _| {
+            c.messages.push(Message::streaming(id, Role::Assistant));
+            c.messages.len() - 1
+        });
+        let mut samples = Vec::new();
+        let mut expected = String::new();
+        for frame in 0..360 {
+            let start = std::time::Instant::now();
+            if frame % 12 == 0 {
+                let chunk = ["一段**说明**。\n\n", "- 示例\n\n", "```rs\n", "f();\n", "```\n\n"][frame / 12 % 5];
+                assert!(t.with(|c, store, fx| c.push_reply(i, id, chunk, store, fx)));
+                expected.push_str(chunk);
+            }
+            if t.h.run_for(period) == 1 && frame >= 60 {
+                samples.push(start.elapsed());
+            }
+        }
+        assert_eq!(t.look(|c| c.messages[i].text.clone()), expected);
+        samples.sort_unstable();
+        let n = samples.len();
+        assert!(n > 0);
+        let over = samples.iter().filter(|&&d| d > period).count();
+        println!("frames={n} p50={:?} p95={:?} over_budget={over}", samples[n / 2], samples[n * 95 / 100]);
+    });
 }

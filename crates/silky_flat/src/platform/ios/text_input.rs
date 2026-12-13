@@ -18,7 +18,7 @@ use super::view::InputTraits;
 use super::pane::WindowInner;
 use crate::geometry::*;
 use crate::input::{KeyDown, Chord, Mods, RawInput};
-use crate::platform::{CapMode, ImeEdit, ImeTarget, EnterKey, ImeConfig};
+use crate::platform::{CapMode, ImeEdit, ImeTarget, EnterKey, ImeConfig, ImeState};
 
 #[derive(Default)]
 pub(crate) struct TextSession {
@@ -52,16 +52,15 @@ fn clamp(range: Range<usize>, len: usize) -> Range<usize> {
     range.start.min(len)..range.end.min(len)
 }
 
-fn snapshot(handler: &mut dyn ImeTarget) -> Option<Snapshot> {
-    let selection = handler.state()?.selection();
-    let marked = handler.state().and_then(|s| s.preedit);
-    let len = text_len(handler);
+fn snapshot(handler: &mut dyn ImeTarget, state: ImeState) -> Snapshot {
+    let selection = state.selection();
+    let len = state.len;
     let start = selection.start.saturating_sub(64);
     let end = selection.end.saturating_add(64).min(len).max(start);
     let around = handler.text(start..end).map(|t| t.1).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (start, around).hash(&mut hasher);
-    Some(Snapshot { selection, marked, len, fingerprint: hasher.finish() })
+    Snapshot { selection, marked: state.preedit, len, fingerprint: hasher.finish() }
 }
 
 /// 记下 UIKit 发起的改动之后的状态，免得再回报给它
@@ -69,7 +68,7 @@ fn acknowledge() {
     let Some(pane) = state().and_then(|state| state.pane()) else {
         return;
     };
-    let current = pane.with_ime(snapshot).flatten();
+    let current = pane.with_ime(|h| h.state().map(|s| snapshot(h, s))).flatten();
     pane.text.borrow_mut().reported = current;
 }
 
@@ -269,14 +268,19 @@ pub(crate) fn sync_after_frame(pane: &WindowInner) {
     if !pane.text.borrow().active {
         return;
     }
-    // 新的输入会话：先按输入框要的样子配置键盘
+    let Some((config, current)) = pane.with_ime(|h| {
+        let state = h.state();
+        let config = state.as_ref().map_or_else(ImeConfig::default, |s| s.config);
+        (config, state.map(|s| snapshot(h, s)))
+    }) else {
+        return;
+    };
+    // 新的输入会话：按输入框的配置准备键盘。
     if !pane.text.borrow().configured {
-        if let Some(config) = pane.with_ime(|h| h.state().map_or_else(ImeConfig::default, |s| s.config)) {
-            pane.text.borrow_mut().configured = true;
-            apply_configuration(pane, &config);
-        }
+        pane.text.borrow_mut().configured = true;
+        apply_configuration(pane, &config);
     }
-    let Some(current) = pane.with_ime(snapshot).flatten() else {
+    let Some(current) = current else {
         return;
     };
     let previous = pane.text.borrow().reported.clone();

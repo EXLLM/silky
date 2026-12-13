@@ -85,6 +85,15 @@ pub(super) struct Goo {
     merge: f32,
 }
 
+// 与 glass_field.wgsl 的 blend3 使用相同的运算顺序。
+fn blend3(mut distances: [f32; 3], k: f32) -> f32 {
+    distances.sort_unstable_by(f32::total_cmp);
+    let [a, b, c] = distances;
+    let u = (k - (b - a)).max(0.0) / k;
+    let v = (k - (c - a)).max(0.0) / k;
+    a - k * (2.0 * u * u * u + v * v * v * (2.0 * (1.0 - u) + v)) / 12.0
+}
+
 impl Goo {
     /// base 是框没鼓起来时的样子
     pub(super) fn new(base: Rect<Px>, radius: f32, swell: f32, split: Option<&Split>) -> Self {
@@ -101,10 +110,13 @@ impl Goo {
         goo
     }
 
-    /// 光滑并集的距离场（同 glass.wgsl 的 scene：融合半径放大 1.5 倍作 k，δ 在 k 之内时减去 k·s³/6）
+    /// 与 glass_field.wgsl 的 scene 一致，三块时对三个距离一起融合。
     fn distance(&self, x: f32, y: f32) -> f32 {
         let k = self.merge.max(1e-3) * 1.5;
         let mut d = self.body.distance(x, y);
+        if let (Some(drop), Some(neck)) = (&self.drop, &self.neck) {
+            return blend3([d, drop.distance(x, y), neck.distance(x, y)], k);
+        }
         for b in self.drop.iter().chain(self.neck.iter()) {
             let a = b.distance(x, y);
             let s = (k - (a - d).abs()).max(0.0) / k;
@@ -294,6 +306,26 @@ pub(super) fn swell_rect(b: Rect<Px>, swell: f32) -> Option<(Rect<Px>, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_distances_match_the_integrated_minimum() {
+        // 独立参考值：把三个均匀变量的生存函数相乘，在各断点间用辛普森精确积三次式。
+        for b in 0..=16 {
+            for c in b..=20 {
+                let (b, c) = (b as f64 / 16.0, c as f64 / 16.0);
+                let survival = |t: f64| (1.0 - t) * (1.0 + b - t).min(1.0) * (1.0 + c - t).min(1.0);
+                let mut expected = -0.5;
+                for pair in [0.0, b, c.min(1.0), 1.0].windows(2) {
+                    let (l, r) = (pair[0], pair[1]);
+                    expected += (r - l) * (survival(l) + 4.0 * survival((l + r) * 0.5) + survival(r)) / 6.0;
+                }
+                let (a, b, c) = (-3.0, 8.0 * b as f32 - 3.0, 8.0 * c as f32 - 3.0);
+                for d in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+                    assert!((blend3(d, 8.0) - (8.0 * expected as f32 - 3.0)).abs() < 1e-6, "{d:?}");
+                }
+            }
+        }
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect<Px> {
         Rect::new(Point::new(Px(x), Px(y)), Size::new(Px(w), Px(h)))

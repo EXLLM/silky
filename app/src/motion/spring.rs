@@ -46,17 +46,37 @@ pub(crate) fn now() -> f64 {
 }
 
 /// 每帧都在变的目标（跟着量出来的高度、跟手）从哪一刻起换：目标是上一帧之后变的，从上一帧 prev 起换，
-/// 与以前逐帧推进时新目标管整整一步一样，不多晚一帧。隔得久的（停过一阵、头一帧）只往前算一个刷新周期，
+/// 与以前逐帧推进时新目标管整整一步一样，不多晚一帧。连续帧按实际间隔（包括掉帧）走。头一帧或停过一阵只往前算一个刷新周期，
 /// 停着的弹簧不会一下子补走停着的那一段
 pub(crate) fn since(prev: f64, now: f64) -> f64 {
     let frame = f64::from(crate::motion::clock::display_refresh().unwrap_or(1.0 / 120.0));
-    if prev.is_finite() { prev.clamp(now - frame, now) } else { now - frame }
+    target_start(prev, now, frame)
+}
+
+fn target_start(prev: f64, now: f64, frame: f64) -> f64 {
+    // 最慢支持的刷新周期内视为连续，在低刷新率下至少容下两帧。
+    let continuous = f64::from(crate::motion::clock::REFRESH_MAX).max(2.0 * frame);
+    if prev.is_finite() && now - prev <= continuous { prev.min(now) } else { now - frame }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Ticker, STEP_MAX};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn target_uses_elapsed_time_until_idle() {
+        for hz in [60.0, 90.0, 120.0, 144.0, 240.0] {
+            let frame = 1.0 / hz;
+            for dt in [frame, 2.0 * frame, 0.05] {
+                assert_eq!(super::target_start(1.0, 1.0 + dt, frame), 1.0);
+            }
+            for prev in [f64::NEG_INFINITY, f64::NAN, 0.0] {
+                assert_eq!(super::target_start(prev, 1.0, frame), 1.0 - frame);
+            }
+            assert_eq!(super::target_start(1.1, 1.0, frame), 1.0);
+        }
+    }
 
     #[test]
     fn ticker_starts_with_one_refresh_and_caps_stalls() {

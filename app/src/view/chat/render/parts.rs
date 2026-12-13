@@ -21,7 +21,7 @@ use crate::view::chat::calls;
 use crate::view::chat::load_front::{cue, LoadFront};
 use crate::view::chat::md_motion::Enter;
 use crate::view::chat::md_render::{wants_full_width, Md, Thinks, BODY};
-use crate::view::chat::msg_actions::{MsgAction, BAR_H, PILL_H, PILL_TOP, SLIDE_ROOM};
+use crate::view::chat::msg_actions::{MsgAction, BAR_H, PILL_H, PILL_TOP, PRESS_HOLD, SLIDE_ROOM};
 use crate::view::chat::sources;
 use crate::view::widgets::ink::{DANGER, HEAD, MUTED, MUTED_FAINT};
 use crate::view::widgets::blur::{glass_of, text_sigma};
@@ -473,13 +473,15 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
                 if let Some(fill) = fill {
                     ui.draw(&COVER, 0, move |d, w| fill.paint(w, d.bounds, lift));
                 }
-                // 亮条从悬停按钮的上缘展开，点下后由按钮自己的执行动画接手。
-                if page.bright_bar && pressed.is_none() {
-                    let visible = smootherstep(((st.spread - 0.25) / 0.65).clamp(0.0, 1.0));
+                // 亮条随展开渐显。按下按钮后保留这条的退场，和按钮自己的执行动画接上。
+                if page.bright_bar {
+                    const PRESS_FADE: f32 = 0.075;
+                    let ready = smootherstep((st.spread - 0.25) / 0.65);
+                    let release = st.press.map_or(1.0, |(_, p)| 1.0 - smootherstep(p * PRESS_HOLD / PRESS_FADE));
                     let (color, glass) = (alpha_linear(theme.toolbar_bar, theme.toolbar_bar.a * page.toolbar_bar_alpha), bar_glass());
-                    let rest = Rest { home: true, drawer: true, ..Rest::default() };
+                    let rest = Rest { home: true, drawer: true, soft_entry: true, ..Rest::default() };
                     ui.bar_drawn(&COVER, rest, move |d, w| {
-                        paint_bright_rect(w, d.bounds, d.radius, color, d.alpha * visible, glass)
+                        paint_bright_rect(w, d.bounds, d.radius, color, d.alpha * ready * release, glass)
                     });
                 }
                 let n = shown.len().max(1) as f32;
@@ -533,7 +535,9 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
                             });
                         }
                         if live {
-                            ui.cell(ACTION_H * 0.5);
+                            if pressed.is_none() {
+                                ui.cell(ACTION_H * 0.5);
+                            }
                             ui.on_hover(move |w, _, on| {
                                 if let Some(c) = w.chat_by_id_mut(cid).filter(|c| on && c.action_hover != Some((id, a))) {
                                     c.action_hover = Some((id, a));

@@ -288,3 +288,47 @@ fn fit_box_is_as_tall_as_the_table_inside() {
     assert_eq!(panel[3], doc[3] + 24.0, "对话框只多出上下内边距");
     assert_eq!(boxed[2], 419.0, "表格撑满对话框的内容宽度");
 }
+
+/// 等高列表跨屏跳转的 CPU 开销。用 --ignored --nocapture 单独跑。
+#[test]
+#[ignore]
+fn compare_list_layout_cost() {
+    for n in [1000, 10000] {
+        for (windowed, rewrite) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut s = stage();
+            let driver = Rc::new(Fixed::default());
+            let view = |ui: &mut Ui<()>| {
+                ui.scroller(&VIEW, 0, driver.clone(), |ui| {
+                    let content = ui.styled(block().h(n as f32 * 40.0));
+                    ui.node(content, 0, |ui| {
+                        let rows = if windowed { ui.in_view(n, 40.0) } else { 0..n };
+                        let at = ui.styled(block().w_full().abs(0.0, rows.start as f32 * 40.0));
+                        ui.node(at, 0, |ui| {
+                            for i in rows {
+                                ui.leaf(&PART, i as u64);
+                            }
+                        });
+                    });
+                });
+            };
+            s.show(0.0, false, view);
+            let mut samples = Vec::new();
+            for i in 1..=110 {
+                let now = i as f64 * 0.1;
+                driver.y.set(if i % 2 == 0 { 5000.0 } else { 12000.0 });
+                let start = std::time::Instant::now();
+                s.step(now);
+                if rewrite || s.e.uncovered() {
+                    s.show(now, false, view);
+                }
+                let elapsed = start.elapsed().as_nanos();
+                assert!(!s.e.uncovered());
+                if i > 10 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            println!("n={n} windowed={windowed} rewrite={rewrite} rows={} p50={}ns p95={}ns", s.e.rows().len(), samples[49], samples[94]);
+        }
+    }
+}

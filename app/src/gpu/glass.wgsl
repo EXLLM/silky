@@ -123,114 +123,13 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 // ———— 形状：距离场与它的一阶、二阶导数 ————
 
-// 距离 d、梯度 g（朝外；融合处长度不到 1）、黑塞矩阵 h（对称）；m 为过这一点的梯度线从边缘往里走到中轴（两边的边一样近的地方）有多深，
-// 窄的玻璃（胶囊、细条）两侧的倒角在那里碰头，对面倒角折过来的光也要算（见 irradiance）
-struct Field {
-    d: f32,
-    g: vec2<f32>,
-    h: mat2x2<f32>,
-    m: f32,
+// 距离场和融合见 glass_field.wgsl。
+fn merge_radius() -> f32 {
+    return u.look.z;
 }
 
-// a·bᵀ
-fn outer2(a: vec2<f32>, b: vec2<f32>) -> mat2x2<f32> {
-    return mat2x2<f32>(a * b.x, a * b.y);
-}
-
-fn neg(f: Field) -> Field {
-    return Field(-f.d, -f.g, f.h * -1.0, f.m);
-}
-
-// 圆角矩形。圆角那一角（四条边都退进 r 之后剩下的那一块之外）是到圆心的距离：梯度沿半径、黑塞 (I − nnᵀ)/l；
-// 四条边外与里面是分段线性的，黑塞为 0。圆心上 l → 0（那里本来就没有方向），曲率封顶在半个逻辑像素。
-// 中轴：圆角的梯度线都汇到圆心，圆心就在中轴上（深 r）；边上的梯度线垂直往里，碰到从圆心出发的 45° 斜线（深 b⊥ − |p∥|）
-// 或中间那一段（深 b）为止
-fn box_field(p: vec2<f32>, b: vec2<f32>, r0: f32) -> Field {
-    let r = min(r0, min(b.x, b.y));
-    let a = abs(p);
-    let w = a - b + r;
-    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
-    if (all(w > vec2<f32>(0.0))) {
-        let l = length(w);
-        let n = s * w / l;
-        return Field(l - r, n, (mat2x2<f32>(1.0, 0.0, 0.0, 1.0) - outer2(n, n)) * (1.0 / max(l, 0.5)), r);
-    }
-    let along_x = w.x > w.y;
-    let g = select(vec2<f32>(0.0, s.y), vec2<f32>(s.x, 0.0), along_x);
-    let m = select(min(b.x - a.x, b.y), min(b.y - a.y, b.x), along_x);
-    return Field(max(w.x, w.y) - r, g, mat2x2<f32>(0.0, 0.0, 0.0, 0.0), max(m, 0.0));
-}
-
-// 第 i 块形状；有边框宽度时只要外框减去内框剩下的一圈（输入框的边框）
-fn shape_field(p: vec2<f32>, i: i32) -> Field {
-    let c = p - u.rects[i].xy;
-    let r = u.shapes[i].x;
-    var f = box_field(c, u.rects[i].zw, r);
-    let ring = u.shapes[i].w;
-    if (ring > 0.0) {
-        let inner = neg(box_field(c, max(u.rects[i].zw - ring, vec2<f32>(0.0)), max(r - ring, 0.0)));
-        if (inner.d > f.d) {
-            f = inner;
-        }
-        f.m = min(f.m, ring * 0.5);
-    }
-    return f;
-}
-
-// 各块形状按三次多项式光滑并集融在一起：差 δ = |a − b| 在 k 之内时 d = min(a, b) − k·s³/6，s = 1 − δ/k。
-// 两边的梯度按 s²/2 混合（大的那边分得 s²/2），黑塞多一项 −(s/k)·ΔgΔgᵀ，在融合的边界上连续地降到 0：
-// 二次的光滑并集在那里黑塞是跳的，折射过去的直线在接缝上弯出一道折痕。
-// 融合半径按 1.5 倍放大：正对着的两条边在相距融合半径的一半时连起来，与旧的二次并集一样
-fn scene(p: vec2<f32>) -> Field {
-    var f = Field(1e5, vec2<f32>(0.0), mat2x2<f32>(0.0, 0.0, 0.0, 0.0), 0.0);
-    let k = max(u.look.z, 1e-3) * 1.5;
-    let n = i32(u.count);
-    for (var i = 0; i < 8; i += 1) {
-        if (i >= n) {
-            break;
-        }
-        let fi = shape_field(p, i);
-        if (i == 0) {
-            f = fi;
-            continue;
-        }
-        let s = max(k - abs(fi.d - f.d), 0.0) / k;
-        let w = 0.5 * s * s;
-        let dg = fi.g - f.g;
-        let fold = outer2(dg, dg) * (s / k);
-        if (fi.d < f.d) {
-            f = Field(fi.d - k * s * s * s / 6.0, mix(fi.g, f.g, w), fi.h * (1.0 - w) + f.h * w - fold, mix(fi.m, f.m, w));
-        } else {
-            f = Field(f.d - k * s * s * s / 6.0, mix(f.g, fi.g, w), f.h * (1.0 - w) + fi.h * w - fold, mix(f.m, fi.m, w));
-        }
-    }
-    return f;
-}
-
-// 只要距离与混合后的参数（x 为距离，yzw 为此处的圆角、倒角倍数、易读性，融合处按权重混合）。大部分像素只用得到这些：外面只有投影，倒角以里是平的，
-// 梯度、黑塞只在倒角那一圈里求
-fn scene_lite(p: vec2<f32>) -> vec4<f32> {
-    var d = 1e5;
-    var at = vec3<f32>(0.0);
-    let k = max(u.look.z, 1e-3) * 1.5;
-    let n = i32(u.count);
-    for (var i = 0; i < 8; i += 1) {
-        if (i >= n) {
-            break;
-        }
-        let di = shape_field(p, i).d;
-        let ai = u.shapes[i].xyz;
-        if (i == 0) {
-            d = di;
-            at = ai;
-            continue;
-        }
-        let s = max(k - abs(di - d), 0.0) / k;
-        let w = 0.5 * s * s;
-        at = select(mix(at, ai, w), mix(ai, at, w), di < d);
-        d = min(d, di) - k * s * s * s / 6.0;
-    }
-    return vec4<f32>(d, at);
+fn shape_params(i: i32) -> vec3<f32> {
+    return u.shapes[i].xyz;
 }
 
 // ———— 背景 ————

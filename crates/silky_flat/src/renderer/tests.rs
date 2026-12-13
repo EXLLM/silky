@@ -98,6 +98,7 @@ fn rrect_row(half: [f64; 2], rx: [f64; 4], ry: [f64; 4], y: f64) -> Option<(f64,
 
 #[test]
 fn rounded_rect_coverage_is_the_exact_pixel_area() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     const MAIN: &str = include_str!("shaders.wgsl");
     let a = MAIN.find("// —— 圆角矩形对像素方格的精确覆盖率 ——").expect("覆盖率函数的开头");
@@ -162,6 +163,7 @@ fn rounded_rect_coverage_is_the_exact_pixel_area() {
 /// 阴影用的 erf2（shaders.wgsl 里截出来）在 [-4, 4] 上与 f64 的参考值对照
 #[test]
 fn shadow_erf_is_accurate() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     const MAIN: &str = include_str!("shaders.wgsl");
     let a = MAIN.find("fn erf2(").expect("erf2 的开头");
@@ -201,6 +203,7 @@ fn shadow_erf_is_accurate() {
 /// 两份逐点对照，亮度也取到 [0, 1] 外面
 #[test]
 fn text_bias_is_the_same_on_cpu_and_gpu() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     const MAIN: &str = include_str!("shaders.wgsl");
     let cut = &MAIN[MAIN.find("fn bias_at(").expect("bias_at 的开头")..MAIN.find("fn text_alpha(").expect("bias_at 的结尾")];
@@ -315,6 +318,7 @@ fn exact_shadow(px: f64, py: f64, hx: f64, hy: f64, r: [f64; 4], s: f64) -> f64 
 /// 阴影与 f64 的精确卷积对照（σ 换成 σ_eff）：各种大小、σ 与圆角之比、四角不同的半径，靠近圆角的像素多抽
 #[test]
 fn shadow_matches_the_exact_convolution() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
     // 宽、高、圆角（左上、右上、右下、左下）、σ（设备像素）
@@ -372,6 +376,7 @@ fn shadow_matches_the_exact_convolution() {
 /// 挖空的阴影：洞是元素本身，不跟着阴影挪。以前洞挪了 (dx, dy)：元素正下方最深的那条被挖掉，元素顶上一条反而压暗
 #[test]
 fn hollow_shadow_hole_is_the_element_itself() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
     // 元素在 (40, 40) 起 200×100，阴影往下挪 10、σ = 6
@@ -393,6 +398,7 @@ fn hollow_shadow_hole_is_the_element_itself() {
 #[test]
 fn path_coverage_matches_the_exact_area_of_the_outline() {
     use crate::path::{LineCap, LineJoin, Sketch, StrokeOptions};
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     // 两笔交叉的 X 加一条斜线，放在相邻的两块里（块外的辅助像素读到别的块的数据也不能卡住）
     let opts = StrokeOptions::default().with_line_width(1.3).with_line_cap(LineCap::Round).with_line_join(LineJoin::Round);
@@ -562,6 +568,7 @@ fn read_level(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
 /// 每一级都是上一级按三角形核（半径一个目标纹素，偶数边长时为 [1, 3, 3, 1] / 8）的加权平均，出界的纹素不算
 #[test]
 fn mipmaps_are_tent_filtered_from_the_level_above() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let device = Arc::new(device);
     let (w, h) = (7u32, 5u32);
@@ -612,6 +619,7 @@ fn mipmaps_are_tent_filtered_from_the_level_above() {
 /// 渐变按像素的覆盖范围取平均、常量原样、比像素细得多的条纹不出摩尔纹
 #[test]
 fn scaled_images_are_filtered_by_their_footprint() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let device = Arc::new(device);
     const MAIN: &str = include_str!("shaders.wgsl");
@@ -702,6 +710,7 @@ fn scaled_images_are_filtered_by_their_footprint() {
 /// 绑定组缓存：一帧轮流用到好几份（一屏的玻璃各有自己的光照图）时第二帧起全部命中；满了顶掉的是最久没用到的
 #[test]
 fn bind_cache_keeps_a_screenful_and_evicts_the_least_recent() {
+    let _gpu = crate::check::gpu();
     let Some((device, _queue)) = device() else { return };
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,

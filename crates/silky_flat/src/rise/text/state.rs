@@ -69,10 +69,13 @@ pub struct RiseState {
     pub(super) exits: Vec<Exit>,
     /// 这次删除之前的排版与删除处：新排版出来后看折行有没有把删除处拉回上面的行（见 rebase_exits）
     pub(super) exit_before: Option<(Rc<Layout>, usize)>,
+    /// 编辑后不变的后缀从哪里开始。光标移开后，后缀仍贴着刚输入的字。
+    pub(super) insertion_end: Option<usize>,
     /// 最近一帧仍在等待开始（hold 中；按行放行的：一行都还没轮到）
     pub(super) waiting: bool,
     /// 页面缩放时同一段字换了折法：各字正从原来的地方滑过来（见 Glide）
     pub(super) glide: Option<Glide>,
+    pub(super) reflow: Option<glide::Reflow>,
 }
 
 /// 回复里已经开始入场的字最远到哪（窗口坐标）：各片叶子绘制时汇总。对话框跟着它拉伸，而不是跟着已到达的全部文字：

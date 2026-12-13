@@ -42,14 +42,21 @@ impl Renderer {
         let nodes = &nodes[..nodes.len().min(crate::sway::MAX_NODES)];
         self.write_nodes(queue, nodes);
         atlas.set_limit(device.limits().max_texture_dimension_2d);
-        self.upload_atlas(atlas);
+        let atlas_written = self.upload_atlas(atlas);
+        if atlas_written {
+            self.blur.atlas_written();
+        }
         let wall = Instant::now();
         self.upload_scene_images(&mut encoder, scene, wall);
         self.touch_scene_images(scene, wall);
         let missing = scene.batches.iter().filter(|b| matches!(b, Batch::Instances { aux: AuxTexture::Image(id), .. } if !self.images.contains_key(id))).count();
         let unchanged = replay && !std::mem::take(&mut self.trimmed);
         if !unchanged {
-            self.prepare_paths_and_blur(device, queue, &mut encoder, scene, &mut lap);
+            self.paths.prepare(device, queue, &mut encoder, &self.aux_layout, scene);
+            lap.lap(profile::Phase::Upload);
+        }
+        if !unchanged || atlas_written {
+            self.prepare_blur(device, queue, &mut encoder, scene);
         }
         lap.lap(profile::Phase::Blur);
         self.sync_flat_layers(device, queue, scene, frame_no, &mut lap);
@@ -200,15 +207,13 @@ impl Renderer {
         self.evict_images(wall);
     }
 
-    /// 路径与模糊要用的贴图：没变的帧不调用
-    fn prepare_paths_and_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &mut Scene, lap: &mut profile::Lap) {
-        self.paths.prepare(device, queue, &mut *encoder, &self.aux_layout, scene);
-        lap.lap(profile::Phase::Upload);
+    /// 模糊需要的源贴图：场景重画或字形贴图更新后准备。
+    fn prepare_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &Scene) {
         let (mono, color, images) = (&self.mono, &self.color, &self.images);
-        self.blur.prepare(device, queue, &mut *encoder, &scene.blurred, |src| match src {
-            Src::Mono => Some((&mono.view, [mono.size; 2])),
-            Src::Color => Some((&color.view, [color.size; 2])),
-            Src::Image(id) => images.get(&id).map(|t| (&t.view, t.size)),
+        self.blur.prepare(device, queue, encoder, &scene.blurred, |src| match src {
+            Src::Mono => Some(&mono.view),
+            Src::Color => Some(&color.view),
+            Src::Image(id) => images.get(&id).map(|t| &t.view),
         });
     }
 

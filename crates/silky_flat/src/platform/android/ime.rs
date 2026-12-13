@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use crate::input::{KeyDown, Chord, Mods, RawInput};
-use crate::platform::{CapMode, ImeEdit, ImeTarget, EnterKey, ImeConfig};
+use crate::platform::{CapMode, ImeEdit, ImeTarget, EnterKey, ImeConfig, ImeState};
 
 use super::java::JavaBridge;
 use super::platform::java;
@@ -88,21 +88,20 @@ fn text_len(handler: &mut dyn ImeTarget) -> usize {
     handler.state().map_or(0, |s| s.len)
 }
 
-fn snapshot(handler: &mut dyn ImeTarget) -> Option<Snapshot> {
-    let selection = handler.state()?.selection();
-    let composing = handler.state().and_then(|s| s.preedit);
-    let len = text_len(handler);
+fn snapshot(handler: &mut dyn ImeTarget, state: ImeState) -> Snapshot {
+    let selection = state.selection();
+    let len = state.len;
     let start = selection.start.saturating_sub(64);
     let end = selection.end.saturating_add(64).min(len).max(start);
     let around = handler.text(start..end).map(|t| t.1).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (start, around).hash(&mut hasher);
-    Some(Snapshot {
+    Snapshot {
         selection,
-        composing,
+        composing: state.preedit,
         len,
         fingerprint: hasher.finish(),
-    })
+    }
 }
 
 fn report(snapshot: &Snapshot) {
@@ -125,7 +124,7 @@ fn after_ime_edit(pane: &WindowInner) {
     if pane.ime.borrow().batch_depth > 0 {
         return;
     }
-    let Some(Some(current)) = pane.with_ime(snapshot) else {
+    let Some(Some(current)) = pane.with_ime(|h| h.state().map(|s| snapshot(h, s))) else {
         return;
     };
     let mut ime = pane.ime.borrow_mut();
@@ -144,13 +143,16 @@ pub(crate) fn sync_after_frame(pane: &WindowInner) {
             return;
         }
     }
-    // 按此刻的焦点输入框配置软键盘：焦点在两个输入框之间换时输入会话不断，要逐帧对照（没变化时 apply_configuration 什么也不做）
-    if let Some(config) = pane.with_ime(|h| h.state().map_or_else(ImeConfig::default, |s| s.config)) {
-        apply_configuration(pane, &config);
-    }
-    let Some(Some(current)) = pane.with_ime(snapshot) else {
+    // 切换焦点输入框时会话不断，键盘配置和编辑快照一起取。
+    let Some((config, current)) = pane.with_ime(|h| {
+        let state = h.state();
+        let config = state.as_ref().map_or_else(ImeConfig::default, |s| s.config);
+        (config, state.map(|s| snapshot(h, s)))
+    }) else {
         return;
     };
+    apply_configuration(pane, &config);
+    let Some(current) = current else { return };
     let mut ime = pane.ime.borrow_mut();
     match &ime.reported {
         Some(previous) if *previous == current => return,
@@ -375,10 +377,12 @@ pub(crate) fn state(pane: &WindowInner) -> Option<[i32; 5]> {
 pub(crate) fn start_session(pane: &WindowInner) -> Option<[i32; 5]> {
     let snapshot = pane
         .with_ime(|handler| {
-            if handler.state().and_then(|s| s.preedit).is_some() {
+            let mut state = handler.state()?;
+            if state.preedit.is_some() {
                 handler.apply(ImeEdit::EndPreedit);
+                state = handler.state()?;
             }
-            snapshot(handler)
+            Some(snapshot(handler, state))
         })
         .flatten()?;
     let mut ime = pane.ime.borrow_mut();

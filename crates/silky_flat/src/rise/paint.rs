@@ -87,15 +87,17 @@ fn paint_tinted(layout: &Layout, pre: &Arranged, bounds: Rect<Px>, row: Option<(
     let wave = pre.tint.as_ref().and_then(|t| t.wave);
     let d = pre.style.cfg.duration.max(FINISH_EPS);
     let margin = pre.margin();
-    for slot in full.slots.iter().filter(|s| !s.space) {
-        if row.is_some_and(|(top, bot)| slot.row_top < top || slot.row_top >= bot) {
-            continue;
-        }
-        let y = bounds.y + slot.row_top;
+    let mut slots = full.slots.as_slice();
+    if let Some((top, bot)) = row {
+        let first = slots.partition_point(|s| s.row_top < top);
+        slots = &slots[first..slots.partition_point(|s| s.row_top < bot)];
+    }
+    for slot in slots.iter().filter(|s| !s.space) {
+        let o = reflow_origin(pre, slot, bounds.at());
+        let y = o.y + slot.row_top;
         if y + pre.line_height + margin < vis.y || y - margin > vis.y + vis.height {
             continue;
         }
-        let o = bounds.at();
         if wave.is_some_and(|w| paint_wave_slot(&w, layout, slot, &full.glyphs, pre, o, margin, pane)) {
             continue;
         }
@@ -235,7 +237,7 @@ pub fn paint_finished(
     bounds: Rect<Px>,
     pane: &mut Pane,
 ) {
-    if pre.tint.is_some() {
+    if pre.tint.is_some() || pre.reflow.is_some() {
         paint_tinted(layout, pre, bounds, None, pane);
         return;
     }
@@ -411,8 +413,10 @@ pub fn clip_fronts(layout: &Layout, pre: &Arranged) -> Vec<Option<Px>> {
             if slot.space {
                 continue;
             }
-            out[si] = front.map(|f| f - (min_travel - slot.advance).max(Px(0.0)));
+            let dx = pre.insertion_shift(slot);
+            out[si] = front.map(|f| f - dx - (min_travel - slot.advance).max(Px(0.0)));
             if let Some(r) = visual_right(slot, slot_phase(slot, pre)) {
+                let r = r + dx;
                 front = Some(front.map_or(r, |f| f.max(r)));
             }
         }
@@ -497,6 +501,13 @@ fn paint_moving_blurred(
     });
 }
 
+fn reflow_origin(pre: &Arranged, slot: &Slot, o: Point<Px>) -> Point<Px> {
+    match &pre.reflow {
+        Some(r) => o + r.offset(slot.ordinal as usize, pre.elapsed),
+        None => o,
+    }
+}
+
 pub fn paint_animating(
     layout: &Layout,
     pre: &Arranged,
@@ -515,10 +526,14 @@ pub fn paint_animating(
 
     for (line, info) in layout.lines.iter().zip(&layout.info) {
         let y0 = o.y + info.top;
-        if y0 + info.height + margin < vis_top || y0 - margin > vis_bot {
+        if pre.reflow.is_none() && (y0 + info.height + margin < vis_top || y0 - margin > vis_bot) {
             continue;
         }
 
+        if pre.reflow.is_some() && (info.slots.is_empty() || t >= info.t_end) {
+            paint_tinted(layout, pre, bounds, Some((info.top, info.top + info.height)), pane);
+            continue;
+        }
         if info.slots.is_empty() {
             if y0 + info.height >= vis_top && y0 <= vis_bot {
                 if pre.tint.is_some() {
@@ -550,7 +565,7 @@ pub fn paint_animating(
         let line = &layout.slots[info.slots.clone()];
         let from = info.slots.start + line.partition_point(|s| o.y + s.row_top + lh + margin < vis_top);
         let to = info.slots.start + line.partition_point(|s| o.y + s.row_top - margin <= vis_bot);
-        let shown = from..to.max(from);
+        let shown = if pre.reflow.is_some() { info.slots.clone() } else { from..to.max(from) };
         // 先画入场中的字（从后往前），再画已落定的字：窄字补足的那段滑动落在前一个字底下，前面的字始终完整盖在上面
         for si in shown.clone().rev() {
             let slot = &layout.slots[si];
@@ -561,10 +576,12 @@ pub fn paint_animating(
             let gl = &layout.glyphs[slot.glyph_start as usize..slot.glyph_end as usize];
             let clip = pre.clips.get(si).copied().flatten();
             let color = ink_of(layout, slot, pre);
+            let o = reflow_origin(pre, slot, Point::new(o.x + pre.insertion_shift(slot), o.y));
             paint_moving_blurred(pane, &pre.style, slot, gl, &m, o, lh, pre.font_size, color, clip, margin);
         }
         for si in shown {
             let slot = &layout.slots[si];
+            let o = reflow_origin(pre, slot, Point::new(o.x + pre.insertion_shift(slot), o.y));
             if !slot.space && matches!(slot_phase(slot, pre), Phase::Settled) && !wave.is_some_and(|w| paint_wave_slot(&w, layout, slot, &layout.glyphs, pre, o, margin, pane)) {
                 paint_static_slot(slot, &layout.glyphs, o, pre.font_size, ink_of(layout, slot, pre), pane);
             }

@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use bytemuck::Zeroable;
 use crate::flat::*;
 use crate::*;
 use smallvec::SmallVec;
@@ -12,10 +13,30 @@ use crate::paints::{self, Paints, WHITE};
 use crate::slots::Rested;
 use crate::style::*;
 use crate::text::{Face, Glyphs, Laid};
+use crate::ui::{STRIP_DRIVEN, STRIP_LINK, STRIP_PICK};
 
 use super::*;
 
+pub(super) fn solid_linked_bar(r: &Row) -> bool {
+    !TOUCH && r.is(flag::BAR) && r.flags & (flag::DRAW | flag::MARK) == 0 && r.extra & (STRIP_LINK | STRIP_DRIVEN | STRIP_PICK) == STRIP_LINK
+}
+
 impl<A: 'static> Engine<A> {
+    pub(super) fn shadow_count(&self, r: &Row) -> usize {
+        if solid_linked_bar(r) { self.linked_shadows } else { r.style().paint.shadows.len() }
+    }
+
+    /// 亮条的投影参数用逻辑像素存，交接途中改缩放时也沿用同一进度。
+    pub(super) fn bar_shadow(&self, r: &Row, turn: Option<&BarShadowTurn>, index: usize) -> Option<FlatPaint> {
+        let shadow = r.style().paint.shadows.get(index).map(|s| {
+            paints::shadow_entry(s, 0.0, paints::color(&self.mem.palette, s.ink), 1.0)
+        });
+        match turn {
+            Some(turn) => turn.paint(index, shadow, self.now),
+            None => shadow,
+        }
+    }
+
     /// 一个节点此刻看上去的外观
     /// 此刻自己的样子：换外观的过渡走到哪，不含悬停、按下
     pub(super) fn base_look(&self, r: &Row, at: u32) -> Look {
@@ -54,8 +75,11 @@ impl<A: 'static> Engine<A> {
         let p = &r.style().paint;
         let mut layer = self.layer.borrow_mut();
         let mut changed = layer.set_paint(base, paints::box_entry(p, &look, self.scale));
-        for (k, s) in p.shadows.iter().enumerate().take(n as usize - 2) {
-            changed |= layer.set_paint(base + 1 + k as u32, paints::shadow_entry(s, p.radius, paints::color(&self.mem.palette, s.ink), self.scale));
+        for k in 0..n as usize - 2 {
+            let shadow = p.shadows.get(k).map_or_else(FlatPaint::zeroed, |s| {
+                paints::shadow_entry(s, p.radius, paints::color(&self.mem.palette, s.ink), self.scale)
+            });
+            changed |= layer.set_paint(base + 1 + k as u32, shadow);
         }
         let ink = self.sweep_entry(&r, at).unwrap_or_else(|| paints::ink_entry(look.ink));
         changed |= layer.set_paint(base + n - 1, ink);
@@ -105,14 +129,15 @@ impl<A: 'static> Engine<A> {
         let table = &mut *layer;
         // 会过渡的用自己的几条
         let own = owns(st) || r.is(flag::BAR);
-        let n = p.shadows.len() as u32 + 2;
+        let shadows = self.shadow_count(&r);
+        let n = shadows as u32 + 2;
         if own && self.s.own[at].1 != n || !own && self.s.own[at].1 > 0 {
             self.paints.release(self.s.own[at]);
             self.s.own[at] = if own { (self.paints.own(&mut table.paints, n), n) } else { (0, 0) };
         }
         let base = self.s.own[at].0;
-        for (k, s) in p.shadows.iter().enumerate() {
-            let id = if own { base + 1 + k as u32 } else { self.paints.of_shadow(table, &self.mem.palette, s, p.radius, self.scale) };
+        for k in 0..shadows {
+            let id = if own { base + 1 + k as u32 } else { self.paints.of_shadow(table, &self.mem.palette, &p.shadows[k], p.radius, self.scale) };
             out.push(FlatInst::cover(node, flat_kind::SHADOW, id));
         }
         let lined = p.border.iter().any(|w| *w > 0.0) && p.stroke != Ink::NONE;

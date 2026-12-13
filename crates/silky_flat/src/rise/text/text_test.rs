@@ -11,6 +11,68 @@ use crate::rise::layout::{ordinals_in, stagger_of, Layout, LayoutKey, Schedule, 
 use super::*;
 
 #[test]
+fn pinyin_before_matching_suffix_keeps_the_suffix_settled() {
+    let cfg = CharRiseConfig::default();
+    let mut schedule = Schedule { times: vec![-2.0, -2.0], gated: false };
+    let mut recent = None;
+    track_edit(&mut schedule, &mut recent, false, true, "ni", "nni", Some(1), 0.0, &cfg);
+    assert_eq!(schedule.times, [0.0, -2.0, -2.0]);
+    track_edit(&mut schedule, &mut recent, true, true, "nni", "nini", Some(2), 0.2, &cfg);
+    assert_eq!(schedule.times, [0.0, 0.2, -2.0, -2.0]);
+}
+
+#[test]
+fn inserted_text_moves_its_same_line_suffix_with_the_caret() {
+    let ts = crate::Typesetter::new(crate::FontSources::default());
+    let font = crate::font::Typeface::ui();
+    let rise = RiseText::new("aXbc\nnext", font.clone(), Px(16.0), Px(24.0), Hsl::default()).caret(2);
+    let mode = rise.config.stagger_mode;
+    let key = LayoutKey {
+        font, font_size: rise.font_size, line_height: rise.line_height, width: Px(200.0),
+        shape_cfg: (mode, rise.config.max_slots), runs_sig: 0, color: rise.color,
+    };
+    let cache = leaf_state(0.0, vec![-2.0, 0.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0]);
+    {
+        let mut guard = cache.0.borrow_mut();
+        let state = guard.as_mut().unwrap();
+        state.text = rise.text.clone();
+        state.insertion_end = Some(2);
+        let lines = ts.paragraphs(rise.text.clone(), rise.font_size, &rise.runs(), Fold::width(Some(key.width)));
+        state.layout = Some(Rc::new(Layout::build(lines, &key, &state.style, &mut state.schedule, 0.0, true, None, &Tints::default(), f64::NEG_INFINITY)));
+        state.key = Some(key);
+    }
+
+    let pose = |elapsed| {
+        let (front, right) = cache.caret_follow(2, elapsed, rise.font_size).unwrap();
+        let guard = cache.0.borrow();
+        let state = guard.as_ref().unwrap();
+        let layout = state.layout.as_ref().unwrap();
+        let mut pre = rise.arranged(layout.clone(), state.style.clone(), elapsed);
+        pre.insertion_tail = rise.insertion_tail(state, elapsed);
+        let slot = |ord| layout.slots.iter().find(|s| s.ordinal == ord).unwrap();
+        assert_eq!(pre.insertion_shift(slot(0)), Px(0.0));
+        assert_eq!(pre.insertion_shift(slot(1)), Px(0.0));
+        let dx = pre.insertion_shift(slot(2));
+        assert!(dx < Px(0.0));
+        assert_eq!(pre.insertion_shift(slot(3)), dx);
+        let (end, _) = layout.position_of(2, rise.line_height).unwrap();
+        let edge = end + dx;
+        assert_eq!(edge, Px(right.clamp(0.0, front.x)));
+        let (_, next_row) = layout.position_of(5, rise.line_height).unwrap();
+        assert_eq!(pre.insertion_shift(&Slot { row_top: next_row, ..*slot(2) }), Px(0.0));
+        edge
+    };
+    assert!(cache.settled(0.0));
+    assert!(!cache.composing_before_text(0.0));
+    cache.0.borrow_mut().as_mut().unwrap().composing = true;
+    assert!(cache.composing_before_text(0.0));
+    assert!(cache.composing_before_text(0.3));
+    assert!(!cache.composing_before_text(2.0));
+    assert!(pose(0.3) > pose(0.0));
+    assert!(rise.insertion_tail(cache.0.borrow().as_ref().unwrap(), 2.0).is_none());
+}
+
+#[test]
 fn settled_rows_can_reenter_after_their_animation_slots_are_dropped() {
     struct Clip(Cell<u64>);
     impl LoadFeed for Clip {
@@ -273,8 +335,10 @@ fn leaf_state(start: f64, times: Vec<f64>) -> RiseCache {
         composing: false,
         exits: Vec::new(),
         exit_before: None,
+        insertion_end: None,
         waiting: false,
         glide: None,
+        reflow: None,
     };
     RiseCache(Rc::new(RefCell::new(Some(state))))
 }
@@ -397,4 +461,41 @@ fn even_out_respects_the_horizon() {
     RiseCache::even_out(&[a.clone(), b.clone()], now, &cfg);
     let last = *abs_times(&b).last().unwrap();
     assert!((last - f64::from(cfg.max_total_delay)).abs() < 1e-9, "{last}");
+}
+
+#[test]
+fn existing_letters_slide_down_on_enter_and_soft_wrap() {
+    let ts = crate::Typesetter::new(crate::FontSources::default());
+    let font = crate::font::Typeface::ui();
+    let lh = Px(24.0);
+    let cfg = CharRiseConfig::default();
+    let build = |text: &'static str, width: Px| {
+        let rise = RiseText::new(text, font.clone(), Px(16.0), lh, Hsl::default());
+        let key = LayoutKey {
+            font: font.clone(), font_size: rise.font_size, line_height: lh, width,
+            shape_cfg: (cfg.stagger_mode, cfg.max_slots), runs_sig: 0, color: rise.color,
+        };
+        let lines = ts.paragraphs(rise.text.clone(), rise.font_size, &rise.runs(), Fold::width(Some(width)));
+        Layout::build(lines, &key, &Style::new(cfg, 16.0, 1.0), &mut Schedule::default(), 0.0, true, None, &Tints::default(), f64::NEG_INFINITY)
+    };
+    let wide = Px(200.0);
+    let old = build("abcd", wide);
+    let split = build("ab\ncd", wide);
+    let r = glide::Reflow::between(&old, &split, None, 4, 2..2, lh, &cfg, 0.0).unwrap();
+    assert_eq!(r.offset(1, 0.0).y, Px(0.0));
+    assert_eq!(r.offset(2, 0.0).y, -lh);
+    let half = f64::from(crate::fx::GLIDE) * 0.5;
+    let y = r.offset(2, half).y;
+    assert!(y > -lh && y < Px(0.0));
+    let next = build("ab\ncdx", wide);
+    let resumed = glide::Reflow::between(&split, &next, Some(&r), 4, 4..5, lh, &cfg, half).unwrap();
+    assert_eq!(resumed.offset(2, half).y, y);
+    assert!(!resumed.active(half * 2.0));
+    assert_eq!(resumed.offset(2, half * 2.0).y, Px(0.0));
+
+    let narrow = old.lines[0].size(lh).width + Px(0.1);
+    let wrap = build("xabcd", narrow);
+    let r = glide::Reflow::between(&old, &wrap, None, 4, 0..1, lh, &cfg, 0.0).unwrap();
+    assert_eq!(r.offset(0, 0.0).y, Px(0.0));
+    assert_eq!(r.offset(4, 0.0).y, -lh);
 }

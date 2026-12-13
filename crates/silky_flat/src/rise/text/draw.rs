@@ -224,7 +224,7 @@ impl RiseText {
         let more = more.get();
         paint_strikes(&layout, pre, bounds, pane);
         paint_ghosts(pre, bounds, pane);
-        if more || !pre.ghosts.is_empty() {
+        if more || pre.reflow.is_some() || !pre.ghosts.is_empty() {
             pane.request_frame();
         }
     }

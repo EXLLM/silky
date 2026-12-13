@@ -740,6 +740,13 @@ impl Pane {
         self.push_blur(sprite, c, blur, BlurSource::Image(image));
     }
 
+    /// 在当前设备倍率下编译并提交路径。保留返回值即可对同一帧做局部命中。
+    pub fn draw_geometry(&mut self, geometry: &mut PathGeometry, space: &PathSpace, color: impl Into<Hsl>) -> anyhow::Result<PlacedPath> {
+        let placed = geometry.prepare(space, f64::from(self.scale))?;
+        self.draw_path_at(placed.path(), placed.offset(), color);
+        Ok(placed)
+    }
+
     pub fn draw_path(&mut self, path: Path, color: impl Into<Hsl>) {
         self.draw_path_at(&path, Point::new(Px(0.0), Px(0.0)), color);
     }

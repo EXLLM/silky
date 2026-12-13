@@ -19,6 +19,7 @@ use crate::text_fx::{text_fx, TextFx, FX_BURST};
 use crate::ui::{Ui, ICON_HELD, SWAP_FX, SWAP_IN, SWAP_LOCK, SWAP_RELOAD, SWAP_SLOW};
 
 use super::*;
+use super::paint::solid_linked_bar;
 
 impl<A: 'static> Engine<A> {
     /// 状态变了：整个重写一遍。instant 时改动直接到位，不打断别的正在动的
@@ -73,6 +74,9 @@ impl<A: 'static> Engine<A> {
                 }
                 if r.is(flag::BAR) {
                     self.bar_rows.push(i as u32);
+                    if solid_linked_bar(r) {
+                        self.linked_shadows = self.linked_shadows.max(r.style().paint.shadows.len());
+                    }
                 }
             }
             let st = r.style();
@@ -87,6 +91,14 @@ impl<A: 'static> Engine<A> {
         }
         self.find_items();
         self.diff();
+        for &i in &self.bar_rows {
+            let at = self.slot[i as usize] as usize;
+            let (_, paints) = self.s.own[at];
+            if paints != 0 && paints as usize != 2 + self.shadow_count(&self.cur.rows[i as usize]) {
+                self.s.stale[at] = true;
+                self.any_p = true;
+            }
+        }
         self.row_of.clear();
         self.row_of.resize(self.s.len(), u32::MAX);
         for (i, &at) in self.slot.iter().enumerate() {
@@ -228,7 +240,7 @@ impl<A: 'static> Engine<A> {
         self.slot.clear();
         self.slot.resize(n, u32::MAX);
         self.ldirty.clear();
-        self.ldirty.resize(n, false);
+        self.ldirty.resize(n, LayoutDirty::Clean);
         self.run = (i64::MIN, 0);
         let pn = self.prev.rows.len();
         if n == 0 {
@@ -247,14 +259,19 @@ impl<A: 'static> Engine<A> {
         }
         if self.any_l {
             for i in (0..n).rev() {
-                if self.ldirty[i] {
+                let dirty = self.ldirty[i];
+                if dirty != LayoutDirty::Clean {
                     let l = &self.cur.rows[i].style().l;
                     self.column_wrap |= l.display == Display::Flex && l.wrap != FlexWrap::NoWrap && !matches!(l.direction, FlexDirection::Row | FlexDirection::RowReverse);
                     let p = self.cur.parent[i];
                     if p != u32::MAX {
-                        self.ldirty[p as usize] = true;
+                        self.ldirty[p as usize] = self.ldirty[p as usize].max(dirty);
                     }
-                    self.s.forget_layout(self.slot[i] as usize);
+                    let at = self.slot[i] as usize;
+                    if dirty == LayoutDirty::Recompile {
+                        self.s.plan[at] = crate::solve::Plan::compile(&self.cur.rows, &self.slot, &self.s.plan, i);
+                    }
+                    self.s.forget_layout(at);
                 }
             }
         }
@@ -288,8 +305,9 @@ impl<A: 'static> Engine<A> {
         // 从不动变成会带着里面的动，或反过来
         self.regroup |= !same_style || a.flags != b.flags || (0..3).any(|k| (a.num[k] == 0.0) != (b.num[k] == 0.0));
         let text = a.text != b.text || ka != kb;
-        if text || (!same_style && sa.l != sb.l) || a.is(flag::CLOSED) != b.is(flag::CLOSED) {
-            self.ldirty[c] = true;
+        let recompile = (!same_style && sa.l != sb.l) || (a.text == 0) != (b.text == 0);
+        if text || recompile || a.is(flag::CLOSED) != b.is(flag::CLOSED) {
+            self.ldirty[c] = if recompile { LayoutDirty::Recompile } else { LayoutDirty::Measure };
             self.any_l = true;
             self.due_fold(self.cur.parent[c]);
         }
@@ -422,7 +440,7 @@ impl<A: 'static> Engine<A> {
             return;
         }
         // 对不上了：剩下的按 id 找（重了 id 的按先后配）
-        self.ldirty[cp] = true;
+        self.ldirty[cp] = LayoutDirty::Recompile;
         self.any_l = true;
         (self.relist, self.regroup) = (true, true);
         self.due_fold(cp as u32);
@@ -510,7 +528,7 @@ impl<A: 'static> Engine<A> {
                 }
             };
             self.slot[i] = at;
-            self.ldirty[i] = true;
+            self.ldirty[i] = LayoutDirty::Recompile;
             self.due(at);
         }
         if let Some(g) = back {

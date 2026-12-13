@@ -261,7 +261,7 @@ impl Default for DeleteMotion {
     }
 }
 
-/// 条目滚进视口时的入场（见 view/widgets/scroll_reveal.rs）：自上而下依次落下的时长与错开间隔。默认与抽屉条目相同
+/// 条目滚进视口时的入场（见 view/widgets/scroll_reveal.rs）：自上而下依次落下的时长与错开间隔。第一行在面板滑动初段入场
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct EntryMotion {
@@ -277,7 +277,7 @@ pub(crate) struct EntryMotion {
 
 impl Default for EntryMotion {
     fn default() -> Self {
-        Self { duration: 0.6, delay: 0.15, stagger: 0.07, speed: 1.0 }
+        Self { duration: 0.6, delay: 0.08, stagger: 0.07, speed: 1.0 }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use bytemuck::Zeroable;
 use crate::flat::*;
-use crate::fx::{ease_in_out, ease_out, APPEAR_BLUR, APPEAR_RISE};
+use crate::fx::{ease_in_out, ease_out, press_bounce, APPEAR_BLUR, APPEAR_RISE};
 use crate::*;
 use smallvec::SmallVec;
 
@@ -12,9 +12,10 @@ use crate::motion::*;
 use crate::paints::self;
 use crate::slots::Acc;
 use crate::style::*;
-use crate::ui::{STRIP_BOUNCE, STRIP_DRIVEN, STRIP_SLIDES, SWAP_RELOAD};
+use crate::ui::{STRIP_BOUNCE, STRIP_DRAWER, STRIP_DRIVEN, STRIP_SLIDES, STRIP_SOFT_ENTRY, SWAP_RELOAD};
 
 use super::*;
+use super::paint::solid_linked_bar;
 
 impl<A: 'static> Engine<A> {
     /// 各滚动区域走到此刻
@@ -643,7 +644,7 @@ impl<A: 'static> Engine<A> {
             let i = self.bar_rows[k] as usize;
             let at = self.slot[i] as usize;
             let p = self.cur.parent[i];
-            let bar = self.bars.get(&(at as u32)).copied().unwrap_or_default();
+            let bar = self.bars.get(&(at as u32)).cloned().unwrap_or_default();
             let moving = bar.moving(now);
             if p == u32::MAX || !(moving || bar.live) {
                 continue;
@@ -676,10 +677,10 @@ impl<A: 'static> Engine<A> {
             let pitch = r.num[3] * self.scale;
             let k = match bar.press {
                 // 正对着点的那一行才整个跟着缩
-                Some((t, q)) if rides && pitch > 0.0 => bounce((now - t) as f32).map_or(1.0, |k| 1.0 - (1.0 - k) * near((y + h * 0.5 - q.y) / pitch)),
+                Some((t, q)) if rides && pitch > 0.0 => press_bounce((now - t) as f32).map_or(1.0, |k| 1.0 - (1.0 - k) * near((y + h * 0.5 - q.y) / pitch)),
                 // 不等高的按钮之间换了选中的：滑过去的一路都在缩、弹（光标那一点还不在条上）
-                Some((t, _)) if r.extra & STRIP_BOUNCE != 0 => bounce((now - t) as f32).unwrap_or(1.0),
-                Some((t, q)) if q.x >= x && q.y >= y && q.x < x + w && q.y < y + h => bounce((now - t) as f32).unwrap_or(1.0),
+                Some((t, _)) if r.extra & STRIP_BOUNCE != 0 => press_bounce((now - t) as f32).unwrap_or(1.0),
+                Some((t, q)) if q.x >= x && q.y >= y && q.x < x + w && q.y < y + h => press_bounce((now - t) as f32).unwrap_or(1.0),
                 _ => 1.0,
             };
             let mut rect = [host.rect[0] + x + w * (1.0 - k) * 0.5, host.rect[1] + y + h * (1.0 - k) * 0.5, w.max(0.0) * k, h.max(0.0) * k];
@@ -699,7 +700,18 @@ impl<A: 'static> Engine<A> {
                     shift = [d[0] - g[0], d[1] - g[1]];
                 }
             }
-            let seen = bar.vis.value(now, BAR_VIS, EPS_VIS).clamp(0.0, 1.0);
+            let soft = r.extra & STRIP_SOFT_ENTRY != 0;
+            let seen = bar.presence(now, soft);
+            if soft && r.extra & STRIP_DRAWER == 0 && window.is_none() {
+                // 入场和退场共用同一进度。轮廓和投影随亮度一起舒展，反向时从当前的大小和位置接着走。
+                let rest = 1.0 - seen;
+                let inset_x = rect[2] * 0.04 * rest;
+                let inset_y = rect[3] * 0.12 * rest;
+                rect[0] += inset_x;
+                rect[1] += inset_y - 5.0 * self.scale * rest;
+                rect[2] -= 2.0 * inset_x;
+                rect[3] -= 2.0 * inset_y;
+            }
             let mut ride = 1.0;
             if rides && pitch > 0.0 {
                 let a = self.ride(p as usize, r.num[3], y / pitch);
@@ -712,25 +724,39 @@ impl<A: 'static> Engine<A> {
             // 应用自己画的条另拿显现的程度（见 drawn）
             let vis = if bar.veil { 0.0 } else if r.is(flag::DRAW) { 1.0 } else { seen };
             let mut n = FlatNode { rect, shift, opacity: self.s.mine[at].opacity * vis * ride, paint: 0.0, clip: clip as f32, ink: 0.0, group: group as f32, pad: 0.0 };
+            let (base, len) = self.s.own[at];
+            let shadow_style = solid_linked_bar(&r).then(|| {
+                bar.relay.and_then(|lead| self.row_of.get(lead as usize)).and_then(|&i| self.cur.rows.get(i as usize)).filter(|r| solid_linked_bar(r)).copied().unwrap_or(r)
+            });
+            let radii = [radius.max(0.0).min(rect[2].min(rect[3]) * 0.5); 4];
+            let mut changed = false;
+            for offset in 0..len.saturating_sub(1) {
+                let mut p = layer.paints[(base + offset) as usize];
+                if let Some(style) = shadow_style.as_ref().filter(|_| offset > 0) {
+                    p = self.bar_shadow(style, bar.shadow.as_deref(), offset as usize - 1).unwrap_or_else(FlatPaint::zeroed);
+                    p.fill2 = p.fill2.map(|v| v * self.scale);
+                }
+                changed |= layer.set_paint(base + offset, FlatPaint { radii, ..p });
+            }
             // 交接途中裁在自己那一段里（不裁在自己的框里），抽屉途中再裁在窗口里
             if flight.is_some() || window.is_some() {
                 let mut span = flight.unwrap_or([-FAR, -FAR, FAR, FAR]);
                 if let Some((top, tall)) = window {
                     let top = layer.shift(&n)[1] + host.rect[1] + top;
-                    (span[1], span[3]) = (span[1].max(top), span[3].min(top + tall));
+                    // 抽屉快展开时逐渐放开投影的范围，收回时反过来。落定后去掉裁切时，投影已经完整露出。
+                    let open = near((full - tall).max(0.0) / (3.0 * self.scale));
+                    let reach = (1..len.saturating_sub(1)).map(|offset| layer.paints[(base + offset) as usize]).filter(|p| p.fill[3] > 0.0).map(|p| {
+                        let [_, dy, sigma, spread] = p.fill2;
+                        3.0 * sigma.hypot(1.0 / 12.0_f32.sqrt()) + dy.abs() + spread.max(0.0) + 1.0
+                    }).fold(0.0, f32::max);
+                    let pad = open * reach;
+                    (span[1], span[3]) = (span[1].max(top - pad), span[3].min(top + tall + pad));
                 }
                 let outer = if flight.is_some() { self.open_clip(i) } else { clip };
                 n.clip = self.bar_cut(&mut layer, at as u32, span, outer) as f32;
             }
             let span = self.s.span[at];
             layer.set_node(at as u32, n, span);
-            let (base, len) = self.s.own[at];
-            let mut changed = false;
-            for e in base..(base + len.max(1) - 1) {
-                let radii = [radius.max(0.0).min(rect[2].min(rect[3]) * 0.5); 4];
-                let p = layer.paints[e as usize];
-                changed |= layer.set_paint(e, FlatPaint { radii, ..p });
-            }
             if changed {
                 layer.touch(at as u32, span);
             }
