@@ -383,7 +383,7 @@ impl<A: 'static> Engine<A> {
                 let pad = (24.0 + row.ty().map_or(0.0, |ty| ty.size)) * self.scale;
                 let top = node.rect[1] + layer.shift(node)[1];
                 let clipped = node.clip > 0.0 && self.cur.swept(i as u32).is_empty() && {
-                    let cut = layer.clips[node.clip as usize].rect;
+                    let cut = layer.resolved_clip(node.clip as usize).rect;
                     top - pad >= cut[3] || top + node.rect[3] + pad <= cut[1]
                 };
                 if std::mem::replace(&mut self.s.text_clipped[at], clipped) != clipped {

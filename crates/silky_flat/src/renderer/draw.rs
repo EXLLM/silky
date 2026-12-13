@@ -52,7 +52,9 @@ impl Renderer {
         let missing = scene.batches.iter().filter(|b| matches!(b, Batch::Instances { aux: AuxTexture::Image(id), .. } if !self.images.contains_key(id))).count();
         let unchanged = replay && !std::mem::take(&mut self.trimmed);
         if !unchanged {
+            let span = self.timer.as_mut().and_then(|t| t.span_begin(&mut encoder, "paths"));
             self.paths.prepare(device, queue, &mut encoder, &self.aux_layout, scene);
+            if let Some(t) = &mut self.timer { t.span_end(&mut encoder, span); }
             lap.lap(profile::Phase::Upload);
         }
         if !unchanged || atlas_written {
@@ -355,7 +357,12 @@ impl Renderer {
                             pass.set_bind_group(2, group, &[]);
                             pass.set_bind_group(3, tables, &[]);
                             (main_bound, bound_aux) = (false, None);
-                            let span = self.timer.as_mut().and_then(|t| t.pass_begin(&mut pass, "flat"));
+                            // 按绑定分组。含路径的层所有批次都绑定图集，flat.path 也包含同层的文字、底色等。
+                            let span = self.timer.as_mut().and_then(|t| t.pass_begin(&mut pass, match f.aux {
+                                AuxTexture::None => "flat",
+                                AuxTexture::Image(_) => "flat.image",
+                                AuxTexture::PathAtlas => "flat.path",
+                            }));
                             let stride = size_of::<crate::flat::FlatInst>() as u64;
                             pass.set_vertex_buffer(0, buf.slice(u64::from(range.start) * stride..u64::from(range.end) * stride));
                             pass.draw(0..4, 0..range.len() as u32);

@@ -19,8 +19,13 @@ impl<A: 'static> Engine<A> {
     pub fn tick(&mut self, now: f64) -> Tick {
         self.now = now;
         let mut out = Tick::default();
-        let live = std::mem::take(&mut self.live);
-        for at in live {
+        // 回调也可能重新排入本帧尚未处理的槽，先清掉整批标记。
+        std::mem::swap(&mut self.live, &mut self.ticking);
+        for &at in &self.ticking {
+            self.s.queued[at as usize] = false;
+        }
+        for k in 0..self.ticking.len() {
+            let at = self.ticking[k];
             let i = self.row_of.get(at as usize).copied().unwrap_or(u32::MAX);
             let Some(mut l) = self.s.live[at as usize].take() else { continue };
             if i == u32::MAX {
@@ -139,11 +144,10 @@ impl<A: 'static> Engine<A> {
             }
             if moving {
                 out.more = true;
-                if !self.live.contains(&at) {
-                    self.live.push(at);
-                }
+                self.queue_live(at);
             }
         }
+        self.ticking.clear();
         // 按曲线走的：走完之前每帧重摆，走完再按落定的样子摆一次
         for k in 0..self.cur.swings.len() {
             let s = &mut self.cur.swings[k];

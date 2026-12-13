@@ -544,3 +544,102 @@ fn zoom_set_in_root_prepare_draws_the_whole_window_that_frame() {
     assert_eq!(pixel(290, 290), [0xff, 0, 0], "缩小的那一帧右下角也画到了");
     assert_eq!(pixel(10, 10), [0xff, 0, 0]);
 }
+
+#[test]
+fn bound_leaf_moves_without_rewrite_and_keeps_hit_area() {
+    check_bound_hit(false, false);
+}
+
+#[test]
+fn bound_group_moves_clipped_child_without_rewrite() {
+    check_bound_hit(true, false);
+}
+
+#[test]
+fn local_clip_matches_full_rewrite_and_hit_area() {
+    check_bound_hit(true, true);
+}
+
+fn check_bound_hit(group: bool, local: bool) {
+    struct Demo {
+        group: bool,
+        local: bool,
+        bind: bool,
+        handle: Cell<Option<PoseHandle>>,
+        writes: Cell<u32>,
+        dx: f32,
+        clicks: u32,
+    }
+    fn view(w: &Demo, ui: &mut Pen<Demo>) {
+        static ROOT: Skin = col().full();
+        static CELL: Skin = block().size(24.0, 24.0).fill(Ink(1));
+        static GROUP: Skin = block().size(16.0, 24.0).hidden();
+        w.writes.set(w.writes.get() + 1);
+        ui.node(&ROOT, 0, |ui| {
+            if w.group {
+                if w.local {
+                    ui.shift(w.dx, 0.0);
+                    if w.bind {
+                        w.handle.set(Some(ui.bind_group_pose()));
+                    }
+                }
+                ui.node(&GROUP, 1, |ui| {
+                    if !w.local {
+                        ui.shift(w.dx, 0.0);
+                        w.handle.set(Some(ui.bind_group_pose()));
+                    }
+                    ui.node(&CELL, 2, |ui| ui.on_press(|w, _| w.clicks += 1));
+                });
+            } else {
+                ui.node(&CELL, 1, |ui| {
+                    ui.shift(w.dx, 0.0);
+                    ui.on_press(|w, _| w.clicks += 1);
+                    w.handle.set(Some(ui.bind_pose()));
+                });
+            }
+        });
+    }
+    let _gpu = crate::check::gpu();
+    Headless::with_virtual_time(|| {
+        let h = Headless::launch(Size::new(Px(120.0), Px(60.0)), 1.0, Duration::from_millis(5), move |rt| {
+            rt.open(PaneOptions::default(), |fx| {
+                let table = FlatView::filling(fx.typesetter(), |e, _| e.set_palette(&[hex_rgb(0xff0000).into()]), view);
+                let engine = Rc::downgrade(table.engine());
+                table.stepping(move |w, ticking, _| {
+                    if ticking && w.dx == 0.0 {
+                        w.dx = 60.0;
+                        let u = PoseUpdate { handle: w.handle.get().unwrap(), shift: [w.dx, 0.0], opacity: 1.0 };
+                        let ok = engine.upgrade().unwrap().borrow_mut().try_update_poses(&[u]);
+                        return Step { rewrite: !ok, more: false };
+                    }
+                    Step { rewrite: false, more: w.dx == 0.0 }
+                });
+                (Demo { group, local, bind: true, handle: Cell::new(None), writes: Cell::new(0), dx: 0.0, clicks: 0 }, Screen::new(table))
+            }).expect("离屏窗口");
+        });
+        h.run_for(Duration::from_millis(80));
+        let Ok((w, _, pixels)) = h.screenshot() else { eprintln!("无离屏设备，跳过像素对照"); return };
+        assert_eq!(h.look(|d: &Demo| (d.dx, d.writes.get())), (60.0, 1));
+        let pixel = |x: usize| {
+            let i = (10 * w as usize + x) * 4;
+            &pixels[i..i + 3]
+        };
+        assert_eq!(pixel(10), [255, 255, 255]);
+        assert_eq!(pixel(70), [255, 0, 0]);
+        if group {
+            assert_eq!(pixel(80), [255, 255, 255]);
+            h.click(80.0, 10.0);
+            assert_eq!(h.look(|d: &Demo| d.clicks), 0);
+        }
+        h.click(10.0, 10.0);
+        assert_eq!(h.look(|d: &Demo| d.clicks), 0);
+        h.click(70.0, 10.0);
+        assert_eq!(h.look(|d: &Demo| d.clicks), 1);
+        if local {
+            h.act(|d: &mut Demo, _| d.bind = false);
+            h.force_frame();
+            assert!(h.look(|d: &Demo| d.writes.get()) > 1);
+            assert!(h.screenshot().unwrap().2 == pixels, "解除绑定后像素应完全相同");
+        }
+    });
+}

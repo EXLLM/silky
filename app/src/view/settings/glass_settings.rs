@@ -615,6 +615,8 @@ fn view(world: &World, ui: &mut Ui<World>) {
                     let cursor = if held { CursorKind::Grabbing } else { CursorKind::Grab };
                     let st = ui.styled(row().abs(f32::from(b.x), f32::from(b.y)).size(f32::from(b.width), f32::from(b.height)).center().middle().cursor(cursor));
                     ui.node(st, 10 + i as u64, |ui| {
+                        // 只在玻璃块上接管触摸，竖着拖也跟手，面板仍可滚动。
+                        ui.holds();
                         if i == LIQUID_SHAPES {
                             ui.text_ink(&PLAIN, &HANDLE_TEXT, tr("毛玻璃"), ink2);
                         }

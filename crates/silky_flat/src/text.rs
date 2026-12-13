@@ -486,8 +486,7 @@ impl Laid {
                 continue;
             }
             let four = p.sub_y == SUBPIXEL_STEPS && !k.color;
-            let phases = u32::from(SUBPIXEL_STEPS);
-            let h = if four { (k.h + phases - 1).div_ceil(phases) } else { k.h };
+            let h = if four { crate::typeset::phased_height(k.h) } else { k.h };
             insts.push(FlatInst { rect: [x + k.left as f32, y - k.top as f32, k.w as f32, h as f32], uv, node: 0, style: style | if four { PHASED } else { 0 } });
         }
         fades.resize(if fades.is_empty() { 0 } else { insts.len() }, u8::MAX);

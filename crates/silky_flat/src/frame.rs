@@ -331,6 +331,8 @@ pub(crate) struct Fit {
 
 /// 一次写出来的东西。两份交替用，稳定之后不再分配
 pub(crate) struct Frame<A: 'static> {
+    pub pose_epoch: u64,
+    pub pose_groups: Vec<u32>,
     pub rows: Vec<Row>,
     pub parent: Vec<u32>,
     pub tref: Vec<(u32, u32)>,
@@ -420,6 +422,8 @@ pub(crate) struct ListUse {
 impl<A> Default for Frame<A> {
     fn default() -> Self {
         Self {
+            pose_epoch: 0,
+            pose_groups: Vec::new(),
             rows: Vec::new(),
             parent: Vec::new(),
             tref: Vec::new(),
@@ -460,6 +464,8 @@ impl<A> Default for Frame<A> {
 
 impl<A> Frame<A> {
     pub fn clear(&mut self) {
+        self.pose_epoch = 0;
+        self.pose_groups.clear();
         self.rows.clear();
         self.parent.clear();
         self.tref.clear();

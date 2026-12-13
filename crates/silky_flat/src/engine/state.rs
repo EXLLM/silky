@@ -556,6 +556,7 @@ pub struct Engine<A: 'static> {
     pub(super) moved: Vec<(u32, Rect<f32>)>,
     pub(super) ghosts: Vec<Ghost>,
     pub(super) live: Vec<u32>,
+    pub(super) ticking: Vec<u32>,
     pub(super) bars: FastMap<u32, Bar>,
     /// 有图标、有特别画法、有伸缩高度、有亮条的行
     pub(super) icons: Vec<u32>,
@@ -676,6 +677,7 @@ impl<A: 'static> Engine<A> {
             moved: Vec::new(),
             ghosts: Vec::new(),
             live: Vec::new(),
+            ticking: Vec::new(),
             bars: FastMap::default(),
             icons: Vec::new(),
             special: Vec::new(),

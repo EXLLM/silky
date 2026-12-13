@@ -94,6 +94,9 @@ pub(crate) struct Slots {
     pub mine: Vec<Acc>,
     /// 这一帧要重算节点
     pub due: Vec<bool>,
+    /// 是否已在 Engine::live 中。释放后槽号可能仍在队列里，复用时保留标记。
+    pub queued: Vec<bool>,
+    pub local_cut: Vec<bool>,
     pub id: Vec<u64>,
     pub free: Vec<u32>,
 }
@@ -162,6 +165,8 @@ impl Slots {
         self.over.push([u32::MAX; 2]);
         self.mine.push(Acc::STILL);
         self.due.push(false);
+        self.queued.push(false);
+        self.local_cut.push(false);
         self.id.push(0);
         self.rel.len() as u32 - 1
     }

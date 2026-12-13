@@ -380,8 +380,8 @@ fn moved(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
             add(a, b);
         } else {
             let clip = clip as usize;
-            was = union(was, intersect(edges(g.clips.copy.first()), if clip == 0 { ALL } else { edges(g.clips.copy.get(clip)) }));
-            is = union(is, intersect(edges(now.clips.first()), if clip == 0 { ALL } else { edges(now.clips.get(clip)) }));
+            was = union(was, intersect(edges(g.clips.copy.first()), if clip == 0 { ALL } else { clip_edges(&g.clips.copy, clip) }));
+            is = union(is, intersect(edges(now.clips.first()), if clip == 0 { ALL } else { clip_edges(&now.clips, clip) }));
         }
     }
     (union(old, was), union(new, is))
@@ -390,6 +390,10 @@ fn moved(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
 const ALL: Rect = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
 
 /// 裁切区里画得到的范围
+fn clip_edges(clips: &[FlatClip], i: usize) -> Rect {
+    edges(clips.get(i).map(|c| c.resolved(clips)).as_ref())
+}
+
 fn edges(c: Option<&FlatClip>) -> Rect {
     c.map_or(EMPTY, |c| [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0])
 }
@@ -463,7 +467,10 @@ fn inst_rect(i: &FlatInst, nodes: &[FlatNode], clips: &[FlatClip], paints: &[Fla
         }
         _ => [x - 2.0, y - 2.0, x + w + 2.0, y + h + 2.0],
     };
-    let clip = |r: Rect, c: usize| clips.get(c).map_or(r, |c| intersect(r, [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0]));
+    let clip = |r: Rect, c: usize| clips.get(c).map_or(r, |c| {
+        let c = c.resolved(clips);
+        intersect(r, [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0])
+    });
     let r = clip(clip(r, 0), n.clip as usize);
     if empty(r) { EMPTY } else { r }
 }

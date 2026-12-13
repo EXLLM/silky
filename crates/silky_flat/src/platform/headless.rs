@@ -264,6 +264,11 @@ impl Headless {
         self.frame();
     }
 
+    /// 与移动端按下时一样，检查触点是否直接开始按住拖动。
+    pub fn touch_holds(&self, at: Point<Px>) -> bool {
+        self.state.with_handler(|h| h.touch_holds(at)).unwrap_or(false)
+    }
+
     pub fn input(&self, event: RawInput) {
         self.state.with_handler(|h| h.input(event));
     }

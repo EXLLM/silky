@@ -281,17 +281,37 @@ impl<A: 'static> Engine<A> {
         r.len > 1 && (!still || m.glide > 0.0 || m.enter > 0.0 || m.shift > 0.0 || m.grow > 0.0 || self.items[i] || faded(m.hover) || faded(m.press) || turning() || swung())
     }
 
+    // 只提升绑定根下、子项全为普通叶子的硬裁切。嵌套裁切、滚动、渐隐和独立动画仍按窗口坐标求交。
+    fn local_cut(&self, i: usize) -> bool {
+        let r = &self.cur.rows[i];
+        if r.len < 2 || self.cur.parent[i] != 0 || self.cur.pose_groups.first() != Some(&0) {
+            return false;
+        }
+        let st = r.style();
+        !st.scroll && !st.tall_clip && st.fade == 0.0 && r.extra == 0
+            && st.moves == Moves::NONE && r.flags & !(flag::HIT | flag::BLOCK) == 0
+            && self.s.live[self.slot[i] as usize].is_none()
+            && self.cur.rows[i + 1..i + r.len as usize].iter().all(|child| {
+                child.len == 1 && !child.style().clip && !child.style().scroll
+                    && child.style().moves == Moves::NONE && child.flags & !(flag::HIT | flag::BLOCK) == 0
+            })
+    }
+
     /// 行变了：定下哪些行占一组、占一个裁切区，各个节点指着哪一组、裁在哪
     fn tie(&mut self) {
         let all = std::mem::take(&mut self.all_due);
         self.bearers.clear();
         let layer = self.layer.clone();
         let mut layer = layer.borrow_mut();
+        // 绑定行已按先序排序，和节点一起扫描。未绑定的叶子不增加记录。
+        let mut next_group = 0;
         for i in 0..self.cur.rows.len() {
             let at = self.slot[i] as usize;
             let r = &self.cur.rows[i];
             let (st, kids) = (r.style(), r.len > 1);
-            let want = [self.carries(i), kids && st.scroll, st.clip || (kids && st.moves.grow > 0.0)];
+            let bound = self.cur.pose_groups.get(next_group) == Some(&(i as u32));
+            next_group += usize::from(bound);
+            let want = [(bound && kids) || self.carries(i), kids && st.scroll, st.clip || (kids && st.moves.grow > 0.0)];
             let mut recs = self.s.recs[at];
             for (rec, want) in [&mut recs.group, &mut recs.inner, &mut recs.cut].into_iter().zip(want) {
                 if want && *rec == 0 {
@@ -303,10 +323,15 @@ impl<A: 'static> Engine<A> {
                 }
             }
             self.s.recs[at] = recs;
-            if want.contains(&true) {
+            let [group, clip] = self.above(i);
+            let local = want == [false, false, true] && group != 0 && clip == 0 && self.local_cut(i);
+            if self.s.local_cut[at] != local {
+                self.s.local_cut[at] = local;
+                self.due(at as u32);
+            }
+            if !local && want.contains(&true) {
                 self.bearers.push(i as u32);
             }
-            let [group, clip] = self.above(i);
             let tied = [if recs.group != 0 { recs.group } else { group }, if recs.cut != 0 { recs.cut } else { clip }];
             if all || self.s.tied[at] != tied || self.s.over[at] != [group, clip] {
                 (self.s.tied[at], self.s.over[at]) = (tied, [group, clip]);
@@ -586,6 +611,10 @@ impl<A: 'static> Engine<A> {
                 }
             }
             let [group, clip] = self.s.tied[slot];
+            if self.s.local_cut[slot] && layer.set_clip(clip, FlatClip::local(rect, group, shift)) {
+                layer.shifted(self.inner_span(i, false), clip);
+                self.stir_up(clip);
+            }
             let n = FlatNode { rect, shift, opacity: mine.opacity, paint: 0.0, clip: clip as f32, ink: ink as f32, group: group as f32, pad: 0.0 };
             let was = layer.nodes[slot];
             let faded = self.cur.rows[i].is(flag::CELL) && was.opacity != n.opacity;

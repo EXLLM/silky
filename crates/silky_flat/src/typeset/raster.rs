@@ -47,6 +47,11 @@ pub(crate) fn fine_glyph(font: FontId, glyph: GlyphId, size_bits: u32, x: f32, y
 /// GlyphKey::subpixel_y：竖直的各个亚像素位置合成一张高 SUBPIXEL_STEPS 倍的位图
 pub(crate) const ALL_PHASES: u8 = SUBPIXEL_STEPS;
 
+/// 相位在最后 1/4 像素内还要插到下一整行，给移入的底边留足一行。
+pub(crate) fn phased_height(rows: u32) -> u32 {
+    rows.div_ceil(u32::from(ALL_PHASES)) + 1
+}
+
 /// 水平亚像素的档数（1/4 像素）
 pub const SUBPIXEL_STEPS: u8 = 4;
 

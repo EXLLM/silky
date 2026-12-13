@@ -285,6 +285,17 @@ fn one_tall_bitmap_holds_every_vertical_phase() {
 }
 
 #[test]
+fn fractional_phase_keeps_the_bottom_of_the_glyph() {
+    // 最后一条有墨的子行在 3 到 4 之间同时贡献给两个相位，后一个相位正好下移一整像素。
+    for rows in 1..=32 {
+        let height = crate::typeset::phased_height(rows);
+        for phase in 0..=4 {
+            assert!((rows - 1 + phase) / 4 < height);
+        }
+    }
+}
+
+#[test]
 fn subpixel_offsets_move_the_ink() {
     // x 往右、y 往下各 1/4 像素：覆盖率整体平移，位图原点不变
     let draw = |dx: f32, dy: f32| {

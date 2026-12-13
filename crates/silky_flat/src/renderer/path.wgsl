@@ -63,7 +63,7 @@ fn ramp_mean(a: f32, b: f32) -> f32 {
     }
     let s = max(lo, 0.0);
     let e = min(hi, 1.0);
-    return (0.5 * (e * e - s * s) + max(hi - max(lo, 1.0), 0.0)) / w;
+    return (0.5 * ((e - s) * (e + s)) + max(hi - max(lo, 1.0), 0.0)) / w;
 }
 
 @fragment
@@ -77,4 +77,27 @@ fn fs_path(v: V) -> @location(0) vec4<f32> {
         acc += e.z * ramp_mean(e.x - local.x, e.y - local.x);
     }
     return vec4<f32>(min(abs(acc), 1.0));
+}
+
+// 定点项用无符号加法，按 2^32 取模。边界内部环绕数为 ±1，最终的有符号和
+// 能放进 i32，即使中间同向的边很多也可以任意分组。最后统一舍入到 R8。
+fn fixed_area(area: f32) -> u32 {
+    return bitcast<u32>(i32(round(area * 8388608.0)));
+}
+
+fn coverage(sum: u32) -> vec4<f32> {
+    let alpha = saturate(abs(f32(bitcast<i32>(sum))) / 8388608.0);
+    return vec4<f32>(round(alpha * 255.0) / 255.0);
+}
+
+@fragment
+fn fs_rows(v: V) -> @location(0) vec4<f32> {
+    let local = clamp(floor(v.pos.xy) - v.rect.xy, vec2<f32>(0.0), v.rect.zw - vec2<f32>(1.0));
+    let row = fetch(v.head + u32(local.y));
+    var sum = 0u;
+    for (var k = 0u; k < min(row.y, MAX_ROW_EDGES); k++) {
+        let e = bitcast<vec4<f32>>(fetch(row.x + k));
+        sum += fixed_area(e.z * ramp_mean(e.x - local.x, e.y - local.x));
+    }
+    return coverage(sum);
 }

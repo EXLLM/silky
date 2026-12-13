@@ -669,7 +669,9 @@ fn view(
     let theme = current_theme().on_backdrop(if on_sky { 1.0 } else { vn.cover });
     {
         let mut lit = v.lit.borrow_mut();
-        let goal = f32::from(u8::from(ui.editing(&v.input)));
+        let page = look();
+        let always = page.input_glow && page.input_glow_always;
+        let goal = f32::from(u8::from(ui.editing(&v.input) || always));
         match v.covered {
             // 抽屉开合时焦点跟着换手，输入框整个随抽屉淡出、淡入（显卡上的层按时间求值）：辉光不再自己淡，停在原处跟着一起淡，
             // 不然它为了这一下逐帧重画这一块。完全看不见了才落到目标上

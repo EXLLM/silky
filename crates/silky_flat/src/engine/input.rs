@@ -303,7 +303,7 @@ impl<A: 'static> Engine<A> {
         let d = l.shift(n);
         let (x, y) = (n.rect[0] + d[0], n.rect[1] + d[1]);
         let inside = p.x >= x && p.y >= y && p.x < x + n.rect[2] && p.y < y + n.rect[3];
-        let clip = l.clips.get(n.clip as usize).filter(|_| n.clip > 0.0);
+        let clip = (n.clip > 0.0).then(|| l.resolved_clip(n.clip as usize));
         inside && clip.is_none_or(|c| p.x >= c.rect[0] && p.y >= c.rect[1] && p.x < c.rect[2] && p.y < c.rect[3])
     }
 

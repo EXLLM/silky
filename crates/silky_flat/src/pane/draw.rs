@@ -422,7 +422,7 @@ impl Pane {
         };
         let phased = p.sub_y == ALL_PHASES && !t.color;
         let h = if phased {
-            (t.h + u32::from(ALL_PHASES) - 1).div_ceil(u32::from(ALL_PHASES))
+            crate::typeset::phased_height(t.h)
         } else {
             t.h
         };

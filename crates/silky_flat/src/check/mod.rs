@@ -12,6 +12,7 @@
 mod enter;
 mod flex_probe;
 mod incremental;
+mod pose;
 mod random;
 mod rewrap;
 mod rules;

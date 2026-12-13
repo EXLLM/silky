@@ -122,7 +122,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: Inst) -> V {
     var params = inst.params;
     let phased = k == K_MONO && inst.params.y > 0.5;
     if (phased) {
-        // 四个竖直相位都在一张里的字形（见 sample_phased）：整像素的部分挪四边形，剩下的是相位（带小数，取样时在相邻两个相位之间插）
+        // 四个竖直相位都在一张里的字形（见 phased_alpha）：整像素的部分挪四边形，剩下的是相位（带小数，取样时在相邻两个相位之间插）
         let q = snap_phase(inst.params.z + d.y * 4.0);
         let whole = floor(q * 0.25);
         params.z = q - whole * 4.0;
@@ -276,11 +276,13 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
     let refs = node_texel(inst.node, 2u);
     // 所在的组：一起挪开、一起淡
     let group = u32(refs.z);
+    var group_shift = vec2<f32>(0.0);
     var shift = pose.xy;
     var alpha = pose.z;
     if (group != 0u) {
         let by = clip_texel(group, 0u);
-        shift += by.xy;
+        group_shift = by.xy;
+        shift += group_shift;
         alpha *= by.z;
     }
     var d = shift + outer.pose.xy;
@@ -388,9 +390,17 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
     var edge = clip_texel(0u, 1u);
     let c = u32(refs.x);
     if (c != 0u) {
-        let r = clip_texel(c, 0u);
+        var r = clip_texel(c, 0u);
+        let soft = clip_texel(c, 1u);
+        if (soft.x == -1e30) {
+            // FlatClip::local：本组内的硬裁切，组平移后再对齐边界。
+            let origin = r.xy + (group_shift + soft.zw);
+            r = vec4<f32>(origin, origin + r.zw);
+            r = select(r, round(r), abs(r - round(r)) < vec4<f32>(0.001));
+        } else {
+            edge = merge_edges(edge, soft);
+        }
         clip = vec4<f32>(max(clip.xy, r.xy), min(clip.zw, r.zw));
-        edge = merge_edges(edge, clip_texel(c, 1u));
     }
     clip = clip + vec4<f32>(outer.pose.xy, outer.pose.xy);
     out.clip = vec4<f32>(max(clip.xy, outer.clip.xy), min(clip.zw, outer.clip.zw));
@@ -414,7 +424,7 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
 }
 
 // 字形、路径贴图集里的一块按亚像素平移后取样：静止时位图正好对着像素，原样取（textureLoad）；
-// 平移带小数时按 Catmull-Rom 三次插值重新取样（只沿带小数的方向取 4 个纹素，两个方向都带小数时 16 个），
+// 彩色字形、路径和缩放中的字形平移带小数时按 Catmull-Rom 三次插值重新取样（只沿带小数的方向取 4 个纹素，两个方向都带小数时 16 个），
 // 块外当作透明（不取到贴图集里旁边的字）。双线性会把字边抹开，静止的字是清楚的、一动就发虚，三次插值保留的边锐利得多。彩色的先预乘再插值
 // 缩放着画的字形（params.w，见 GlyphZoom::Ladder）：块按别的字号栅格化，像素中心先按矩形与块的大小之比换到块里的纹素坐标，
 // 再同样三次插值。缩小（缩放途中取不小于此刻字号的档）时一个像素跨不到 1.2 个纹素，四个纹素宽的核够用
@@ -448,6 +458,27 @@ fn sample_moving(t: texture_2d<f32>, v: V, p: vec2<f32>, colored: bool) -> vec4<
     return select(saturate(sum), vec4<f32>(min(max(sum.rgb, vec3<f32>(0.0)), vec3<f32>(a)), a), colored);
 }
 
+// 单色字形平移按像素重叠面积分配校正后的不透明度。三次插值的负瓣被截掉后，细笔画在半像素处会周期性变粗。
+fn mono_row(t: texture_2d<f32>, v: V, i: vec2<f32>, f: f32) -> f32 {
+    let a = text_alpha(texel(t, v, i, false).r, v.color.rgb);
+    if (f == 0.0) {
+        return a;
+    }
+    let b = text_alpha(texel(t, v, i + vec2<f32>(1.0, 0.0), false).r, v.color.rgb);
+    return mix(a, b, f);
+}
+
+fn moving_alpha(t: texture_2d<f32>, v: V, p: vec2<f32>) -> f32 {
+    let q = p - v.bounds.xy - vec2<f32>(0.5);
+    let i = floor(q);
+    let f = q - i;
+    let a = mono_row(t, v, i, f.x);
+    if (f.y == 0.0) {
+        return a;
+    }
+    return mix(a, mono_row(t, v, i + vec2<f32>(0.0, 1.0), f.x), f.y);
+}
+
 // 相位离整数不到 1/1000 的就是整的：层的平移带着浮点误差，停在整像素上时与不挪的画得一样
 fn snap_phase(q: f32) -> f32 {
     return select(q, round(q), abs(q - round(q)) < 1e-3);
@@ -456,8 +487,8 @@ fn snap_phase(q: f32) -> f32 {
 // 四个竖直相位合在一张里的字形（贴图一行是 1/4 像素高，见 glyph_raster.rs 的 rasterize_phases）：一个像素是往下挪了 params.z 行之后
 // 盖住它的那四行的平均，就是在这个 1/4 像素位置上直接栅格化的覆盖率，滚动途中的字与停下来重画的一样清楚。
 // 相位带小数 u 时是那四行往下挪 u 行的平均（上面那行进来 u、最下面那行留 1 − u，同在相邻两个相位之间线性插）：
-// 只取整到 1/4 像素的话，慢慢停下的那一段字一格一格地走，框却是连续的，字在框里来回抖。水平方向带小数（抽屉滑动）时同 sample_moving
-fn sample_phased(t: texture_2d<f32>, v: V, p: vec2<f32>) -> f32 {
+// 只取整到 1/4 像素的话，慢慢停下的那一段字一格一格地走，框却是连续的，字在框里来回抖。水平方向带小数（抽屉滑动）时同 mono_row
+fn phased_alpha(t: texture_2d<f32>, v: V, p: vec2<f32>) -> f32 {
     let q = p - v.bounds.xy - vec2<f32>(0.5);
     let z = floor(v.params.z);
     let u = v.params.z - z;
@@ -467,12 +498,7 @@ fn sample_phased(t: texture_2d<f32>, v: V, p: vec2<f32>) -> f32 {
     if (f == 0.0) {
         return phased_texel(t, v, i, row, u);
     }
-    let w = catmull_rom(f);
-    var sum = 0.0;
-    for (var x = -1; x <= 2; x++) {
-        sum += w[x + 1] * phased_texel(t, v, i + f32(x), row, u);
-    }
-    return saturate(sum);
+    return mix(phased_texel(t, v, i, row, u), phased_texel(t, v, i + 1.0, row, u), f);
 }
 
 fn phased_texel(t: texture_2d<f32>, v: V, x: f32, row: f32, u: f32) -> f32 {
@@ -483,7 +509,7 @@ fn phased_texel(t: texture_2d<f32>, v: V, x: f32, row: f32, u: f32) -> f32 {
     if (u > 0.0) {
         sum += u * (texel(t, v, vec2<f32>(x, row - 1.0), false).r - texel(t, v, vec2<f32>(x, row + 3.0), false).r);
     }
-    return sum * 0.25;
+    return text_alpha(sum * 0.25, v.color.rgb);
 }
 
 // 相对 floor 在 -1、0、1、2 处的四个纹素的 Catmull-Rom 权重（f = 0 时为 0、1、0、0）
@@ -862,11 +888,13 @@ fn shade(v: V, p: vec2<f32>) -> vec4<f32> {
         case 2: {
             var s: f32;
             if (v.params.y > 0.5) {
-                s = sample_phased(t_mono, v, p);
+                s = phased_alpha(t_mono, v, p);
+            } else if (v.params.w > 0.5) {
+                s = text_alpha(sample_moving(t_mono, v, p, false).r, v.color.rgb);
             } else {
-                s = sample_moving(t_mono, v, p, false).r;
+                s = moving_alpha(t_mono, v, p);
             }
-            let a = text_alpha(s, v.color.rgb) * v.color.a;
+            let a = s * v.color.a;
             return vec4<f32>(v.color.rgb * a, a);
         }
         case 3: {

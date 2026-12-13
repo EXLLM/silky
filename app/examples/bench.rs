@@ -253,8 +253,10 @@ fn main() {
     let only = std::env::args().nth(2);
     let h = Headless::launch(Size::new(Px(W), Px(H)), 1.5, Duration::from_micros(6944), silky_chat::launch);
     let b = Bench { h, shots };
+    let _ = b.h.take_stats();
     let want = |name: &str| only.as_deref().is_none_or(|o| name.contains(o));
     b.settle();
+    println!("== 00-launch\n{}", b.h.take_stats());
     b.shot("00-launch");
     // 打开对话记录抽屉，点第一条
     b.h.click(36.0, 28.0);

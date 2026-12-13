@@ -303,3 +303,115 @@ fn mixed_layout_matches_general_during_resize_and_edits() {
         assert_eq!(super::differ(&a.e, &b.e), None, "step={step} w={w}");
     }
 }
+
+#[test]
+#[ignore = "批量位移动画与兄弟重排，单线程 release 下比较中位耗时"]
+fn queue_probe() {
+    static ROOT: Skin = col().w_full();
+    static CELL: Skin = block().h(12.0).slide(1.0, crate::Curve::LINEAR);
+    for n in [32u64, 512, 4096, 16384] {
+        for mode in ["tick", "duplicate", "unique"] {
+            let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+            let write = |s: &mut Stage, flip: bool| {
+                s.e.write(0.0, false, |ui| {
+                    ui.node(&ROOT, 0, |ui| {
+                        for i in 1..=n {
+                            let key = match mode {
+                                "tick" => i,
+                                _ if i == 1 && flip => n + 1,
+                                "duplicate" => 1,
+                                _ => i,
+                            };
+                            ui.node(&CELL, key, |ui| {
+                                if mode == "tick" && flip {
+                                    ui.shift(20.0, 0.0);
+                                }
+                            });
+                        }
+                    });
+                });
+            };
+            write(&mut s, false);
+            s.e.begun();
+            write(&mut s, true);
+            let mut samples = [0; 31];
+            for (k, sample) in samples.iter_mut().enumerate() {
+                let start = std::time::Instant::now();
+                if mode == "tick" {
+                    assert!(s.e.tick((k + 1) as f64 / 100.0).more);
+                } else {
+                    write(&mut s, k % 2 != 0);
+                }
+                *sample = start.elapsed().as_nanos();
+            }
+            samples[3..].sort_unstable();
+            println!("{n:5} {mode:9} {} ns", samples[17]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "固定拓扑的普通叶子位移，比较重写与按槽更新"]
+fn sparse_shift_probe() {
+    use super::stage::differ;
+    use crate::ui::Ui;
+    static ROOT: Skin = col().w_full();
+    static CELL: Skin = block().h(8.0).fill(crate::Ink(1));
+    for n in [64usize, 1024, 16384] {
+        for changed in [1, n / 16, n] {
+            let view = |x: f32| move |ui: &mut Ui<()>| {
+                ui.node(&ROOT, 0, |ui| {
+                    for i in 0..n {
+                        ui.node(&CELL, i as u64, |ui| {
+                            if i % (n / changed) == 0 {
+                                ui.shift(x, 0.0);
+                            }
+                        });
+                    }
+                });
+            };
+            let init = || {
+                let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+                s.show(0.0, true, view(0.0));
+                s.e.begun();
+                s
+            };
+            let (mut full, mut patch) = (init(), init());
+            let slots: Vec<_> = (0..n).step_by(n / changed).map(|i| patch.e.slot_of(i + 1)).collect();
+            let update = |s: &mut Stage, direct: bool, x: f32| {
+                s.e.layer.borrow_mut().dirt.clear();
+                if direct {
+                    for &at in &slots {
+                        s.e.probe_shift_leaf(at, x);
+                    }
+                    s.step(0.0);
+                } else {
+                    s.show(0.0, true, view(x));
+                }
+            };
+            for x in [1.0, -0.25, 0.0, 2.0] {
+                update(&mut full, false, x);
+                update(&mut patch, true, x);
+                assert_eq!(differ(&full.e, &patch.e), None);
+            }
+            for base in [0.0, 1.0] {
+                let mut times = [[0u128; 15]; 2];
+                let count = (32768 / n).max(8);
+                for round in 0..15 {
+                    for k in 0..2 {
+                        let j = (round + k) % 2;
+                        let s = if j == 0 { &mut full } else { &mut patch };
+                        let start = std::time::Instant::now();
+                        for frame in 0..count {
+                            update(s, j == 1, std::hint::black_box(base + (frame % 2) as f32));
+                        }
+                        times[j][round] = start.elapsed().as_nanos() / count as u128;
+                    }
+                }
+                let [a, b] = times.map(|mut t| { t.sort_unstable(); t[7] });
+                assert_eq!(differ(&full.e, &patch.e), None);
+                println!("rows={n} changed={changed} base={base} full={a}ns patch={b}ns");
+            }
+        }
+    }
+}

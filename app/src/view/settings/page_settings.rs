@@ -149,7 +149,8 @@ static SECTIONS: [Section; 26] = [
         note: Some(t("辉光的颜色在上面的“颜色”里，光标的颜色在下面")),
         fold: false,
         switches: &[
-            Switch { label: t("输入框辉光"), hint: t("输入框聚焦时外面的一圈辉光，玻璃输入框也一样"), get: |p| p.input_glow, set: |p, v| p.input_glow = v },
+            Switch { label: t("输入框辉光"), hint: t("输入框外面的一圈辉光，玻璃输入框也一样"), get: |p| p.input_glow, set: |p, v| p.input_glow = v },
+            Switch { label: t("辉光常亮"), hint: t("开启输入框辉光后，打开此项可让未聚焦的输入框也亮起"), get: |p| p.input_glow_always, set: |p, v| p.input_glow_always = v },
             Switch { label: t("光标"), hint: t("输入框里闪烁的光标。关掉后只是不画，打字与输入法照常"), get: |p| p.caret, set: |p, v| p.caret = v },
         ],
         params: &[
@@ -160,6 +161,7 @@ static SECTIONS: [Section; 26] = [
         ],
         reset: |p| {
             let d = PageSettings::default();
+            p.input_glow_always = d.input_glow_always;
             (p.input_glow, p.glow_strength, p.glow_size) = (d.input_glow, d.glow_strength, d.glow_size);
             (p.caret, p.caret_opacity, p.caret_blink) = (d.caret, d.caret_opacity, d.caret_blink);
         },
@@ -628,7 +630,7 @@ const COLORS: [(&str, &str); PageColors::COUNT] = [
     (t("强调色"), t("变蓝的文字和图标、亮条、滑块、选区")),
     (t("灰条与悬停"), t("灰条和悬停的底色，思考过程胶囊、代码块的浅灰底")),
     (t("线条"), t("描边、分隔线和滑块的轨道")),
-    (t("辉光颜色"), t("输入框聚焦时的辉光，没改过时跟着强调色")),
+    (t("辉光颜色"), t("输入框的辉光，没改过时跟着强调色")),
     (t("打字光标颜色"), t("文字光标，没改过时跟着强调色")),
     (t("头像边框颜色"), t("头像外缘的边框，没改过时跟着强调色")),
     (t("亮条颜色"), t("光标所在项的亮条，没改过时是面板色与强调色的混合")),

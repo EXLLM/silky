@@ -1388,3 +1388,93 @@ fn folded_siblings_keep_spacing_and_clear_subpixel_offsets() {
         assert!(fractional);
     }
 }
+
+#[test]
+fn reordered_duplicates_keep_fifo_slots() {
+    static ROOT: Skin = col();
+    static CELL: Skin = block().h(10.0);
+    let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+    let write = |s: &mut Stage, keys: &[u64]| {
+        s.e.write(0.0, true, |ui| {
+            ui.node(&ROOT, 0, |ui| {
+                for &key in keys {
+                    ui.leaf(&CELL, key);
+                }
+            });
+        });
+        (1..=keys.len()).map(|i| s.e.slot_of(i)).collect::<Vec<_>>()
+    };
+    let old = write(&mut s, &[1, 2, 1, 3, 2, 1]);
+    let new = write(&mut s, &[2, 1, 2, 3]);
+    assert_eq!(new, [old[1], old[0], old[4], old[3]]);
+    let more = write(&mut s, &[1, 2, 1, 2, 3, 1]);
+    assert_eq!([more[0], more[1], more[3], more[4]], [old[0], old[1], old[4], old[3]]);
+    assert_ne!(more[2], more[5]);
+}
+
+#[test]
+fn restart_and_recycle_during_shift() {
+    static ROOT: Skin = col();
+    static CELL: Skin = block().h(10.0).slide(1.0, crate::Curve::LINEAR);
+    let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+    let write = |s: &mut Stage, dx: Option<f32>| {
+        s.e.write(0.0, false, |ui| {
+            ui.node(&ROOT, 0, |ui| {
+                if let Some(x) = dx {
+                    ui.node(&CELL, 1, |ui| ui.shift(x, 0.0));
+                }
+            });
+        });
+    };
+    write(&mut s, Some(0.0));
+    s.e.begun();
+    let slot = s.e.slot_of(1);
+    write(&mut s, Some(10.0));
+    write(&mut s, None);
+    write(&mut s, Some(0.0));
+    assert_eq!(s.e.slot_of(1), slot);
+    write(&mut s, Some(20.0));
+    assert!(s.e.tick(0.1).more);
+    s.e.restart();
+    assert!(!s.e.tick(0.2).more);
+    s.e.begun();
+    write(&mut s, Some(30.0));
+    assert!(s.e.tick(0.3).more);
+    assert!(!s.e.tick(2.0).more);
+}
+
+#[test]
+fn sparse_pose_edits_and_reindex_match_fresh() {
+    static CELL: Skin = block().h(10.0).fill(Ink(1));
+    static ALT: Skin = block().h(12.0).fill(Ink(2));
+    let mut s = stage();
+    // 交替走复用、超过内联容量、末行样式变动、容器分组改变与重排。
+    for (step, (changed, group, alt, rotate)) in [
+        (0, false, false, false), (1, false, false, false), (1, true, false, false),
+        (16, true, false, false), (0, true, false, false), (17, true, false, false),
+        (16, false, true, false), (1, false, true, true), (0, false, true, true),
+        (1, true, true, true), (0, false, false, false),
+    ].into_iter().enumerate() {
+        let view = |ui: &mut Ui<()>| {
+            ui.node(&ROOT, 0, |ui| {
+                if group {
+                    ui.shift(2.0, -3.0);
+                    ui.opacity(0.75);
+                }
+                for i in 0..24 {
+                    let key = if rotate { (i + 1) % 24 } else { i };
+                    ui.node(if alt && i == 23 { &ALT } else { &CELL }, key, |ui| {
+                        if i < changed {
+                            ui.shift(1.5, 0.0);
+                            ui.opacity(0.5);
+                        }
+                    });
+                }
+            });
+        };
+        let mut fresh = stage();
+        fresh.show(0.0, true, view);
+        s.show(0.0, true, view);
+        assert_eq!(super::stage::differ(&s.e, &fresh.e), None, "step {step}");
+    }
+}

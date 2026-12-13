@@ -35,7 +35,7 @@ impl<A: 'static> Engine<A> {
             if clip == 0 {
                 continue;
             }
-            let c = l.clips[clip].rect;
+            let c = l.resolved_clip(clip).rect;
             let gone = c[2] <= c[0] || c[3] <= c[1] || item && {
                 let [x, y, w, h] = self.placed(i, &l);
                 let m = SPILL * s;
@@ -139,7 +139,7 @@ impl<A: 'static> Engine<A> {
             }
         };
         // 只是占着、此刻什么都没裁的不算
-        let clip = (n.clip > 0.0).then(|| l.clips[n.clip as usize]).filter(|FlatClip { rect: c, .. }| c[0] > -FAR || c[2] < FAR || c[1] > -FAR || c[3] < FAR).map(|FlatClip { rect: c, edge }| Cut {
+        let clip = (n.clip > 0.0).then(|| l.resolved_clip(n.clip as usize)).filter(|FlatClip { rect: c, .. }| c[0] > -FAR || c[2] < FAR || c[1] > -FAR || c[3] < FAR).map(|FlatClip { rect: c, edge }| Cut {
             bounds: Rect::spanning(Point::new(Px(c[0] / s), Px(c[1] / s)), Point::new(Px(c[2] / s), Px(c[3] / s))),
             edge: edge.map(|v| Px(v / s)),
         });
@@ -237,11 +237,14 @@ impl<A: 'static> Engine<A> {
 
     /// 隔了一阵没显示、又要显示了：下一次写直接到位，没有入场；亮条落回选中的
     pub fn restart(&mut self) {
+        self.cur.pose_epoch = 0;
         self.first = true;
         for g in std::mem::take(&mut self.ghosts) {
             self.bury(g);
         }
-        self.live.clear();
+        for at in self.live.drain(..) {
+            self.s.queued[at as usize] = false;
+        }
         for i in 0..self.slot.len() {
             let at = self.slot[i] as usize;
             let live = self.s.live[at].take();
@@ -253,7 +256,7 @@ impl<A: 'static> Engine<A> {
             let entry = live.and_then(|l| l.entry);
             self.s.live[at] = entry.map(|e| Box::new(Live { entry: Some(e), ..Live::default() }));
             if entry.is_some_and(|e| !e.done(self.now)) {
-                self.live.push(at as u32);
+                self.queue_live(at as u32);
             }
             self.s.stale[at] = true;
         }

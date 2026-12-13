@@ -216,7 +216,8 @@ impl Renderer {
         let flat_cache = || FlatCache::new(device, [&globals_layout, &atlas_layout, &aux_layout], render_format);
 
         let path_format = gpu.path_format;
-        let path_cache = || PathCache::new(device, path_format);
+        let adapter = &gpu.adapter;
+        let path_cache = || PathCache::new(device, adapter, path_format);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
