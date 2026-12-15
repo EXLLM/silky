@@ -44,8 +44,10 @@ impl WordPose {
     pub(crate) const REST: Self = Self { dx: 0.0, dy: 0.0, scale: 1.0, alpha: 1.0, sigma: 0.0 };
 
     /// 看得出是静止的字（按普通字画）
-    pub(crate) fn is_rest(&self) -> bool {
-        self.alpha >= 0.999 && self.dx.abs() < 0.01 && self.dy.abs() < 0.01 && (self.scale - 1.0).abs() < 0.001 && self.sigma < 0.05
+    pub(crate) fn is_rest(&self, device_scale: f32) -> bool {
+        // σ 小于 0.24 个设备像素时，相邻纹素的高斯权重不足 0.00017。
+        // 已经归位的字直接画，省掉尾段逐字的两遍卷积。
+        self.alpha >= 0.999 && self.dx.abs() < 0.01 && self.dy.abs() < 0.01 && (self.scale - 1.0).abs() < 0.001 && self.sigma * device_scale < 0.24
     }
 }
 
@@ -165,6 +167,14 @@ impl TextWave {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_glyph_uses_device_pixels_for_blur() {
+        let p = WordPose { sigma: 0.15, ..WordPose::REST };
+        assert!(p.is_rest(1.0));
+        assert!(!p.is_rest(2.0));
+        assert!(!(WordPose { dy: 0.5, ..p }).is_rest(1.0));
+    }
 
     /// 加载波：开始时看不见、在下面、糊着；走完落定，与静止的字一模一样；后面的字晚出发
     #[test]

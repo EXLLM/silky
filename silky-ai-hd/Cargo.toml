@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/EXLLM/silky"
-authors = ["Silky Project Contributors"]
+authors = ["EXLLM"]
 
 # 独立 workspace：本目录位于上级 silky-ai-chat workspace 之内，不声明会被其吸收而无法单独构建。
 [workspace]

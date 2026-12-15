@@ -11,6 +11,8 @@
 //! 绘制顺序上开头那一截（背景、各块玻璃）连着几帧都没变时，画到那里存一张窗口大小的图，之后从存档接着画——
 //! 要重画的那一块先从存档拷回来，只画排在后面的，排在前面的玻璃不再重来，也不再把矩形带大
 
+mod tiles;
+pub(super) use tiles::{Region, LIMIT};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,7 +26,7 @@ pub(super) type Rect = [f32; 4];
 
 pub(super) const EMPTY: Rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
 /// 变了的超过窗口的这么多就整个重画：省不了多少，还少一道清底
-const FULL_AT: f32 = 0.7;
+const FULL_AT: f32 = 0.95;
 /// 开头那一截连着这么多帧没变才存档：存档那一帧要从头画到尾，还多拷一遍窗口
 const CALM: u32 = 4;
 /// 存档能让每帧少画窗口的这么多才值得
@@ -52,7 +54,7 @@ enum Item {
     Flat(u32),
 }
 
-/// 平表界面的一段：哪一层的哪一段，外面的动画层，整层画得到的范围
+/// 平表界面的一段：哪一层的哪一段，外面的动画层，该段画得到的范围
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct FlatKey {
     layer: u64,
@@ -60,12 +62,35 @@ pub(super) struct FlatKey {
     aux: AuxTexture,
     outer: u32,
     whole: Rect,
+    full_layer: bool,
+    cached: std::ops::Range<usize>,
+    chunks: std::ops::Range<usize>,
 }
 
 impl FlatKey {
-    pub fn of(u: &FlatUse) -> Self {
+    pub fn of(u: &FlatUse, cache: &mut Vec<Rect>, chunk_cache: &mut Vec<Rect>) -> Self {
         let l = u.layer.borrow();
-        Self { layer: l.id, range: u.range.clone(), aux: u.aux, outer: l.outer(), whole: flat::whole(&l) }
+        let start = cache.len();
+        let chunk_start = chunk_cache.len();
+        let whole = if u.range.len() > flat::CHUNK_SIZE {
+            flat::bounds_chunked(&l, u.range.clone(), cache, Some(chunk_cache))
+        } else {
+            flat::bounds(&l, u.range.clone(), cache)
+        };
+        Self { full_layer: u.range.start == 0 && u.range.end as usize == l.insts.len(), layer: l.id, range: u.range.clone(), aux: u.aux, outer: l.outer(), whole, cached: start..cache.len(), chunks: chunk_start..chunk_cache.len() }
+    }
+
+    fn bounds<'a>(&self, cache: &'a [Rect]) -> Option<&'a [Rect]> {
+        (self.cached.len() == self.range.len()).then(|| &cache[self.cached.clone()])
+    }
+
+    pub(super) fn matches(&self, u: &FlatUse) -> bool {
+        let l = u.layer.borrow();
+        self.layer == l.id
+            && self.range == u.range
+            && self.aux == u.aux
+            && self.outer == l.outer()
+            && self.full_layer == (u.range.start == 0 && u.range.end as usize == l.insts.len())
     }
 }
 
@@ -89,12 +114,17 @@ impl CustomKey {
 /// 上一帧画了什么
 #[derive(Default)]
 pub(super) struct Painted {
+    tiles: tiles::History,
+    pub(super) flat_bounds: Vec<Rect>,
+    pub(super) flat_chunks: Vec<Rect>,
     items: Vec<Item>,
     instances: Vec<Instance>,
     blurred: Vec<BlurSprite>,
     nodes: Vec<NodeGpu>,
     customs: Vec<(CustomKey, Arc<dyn CustomDraw>)>,
-    flats: Vec<FlatKey>,
+    pub(super) scratch_customs: Vec<CustomKey>,
+    pub(super) flats: Vec<FlatKey>,
+    pub(super) scratch_keys: Vec<FlatKey>,
     clear: [f32; 4],
     size: [u32; 2],
     /// 目标里确实是上面这些
@@ -125,13 +155,13 @@ impl Plan {
 }
 
 /// 要画的批次：遮挡物（见 Scene::occluder）之前的不画
-pub(super) fn visible(scene: &Scene, from: Option<Occluder>) -> Vec<Batch> {
-    let Some(o) = from else { return scene.batches.clone() };
+pub(super) fn visible(scene: &Scene, from: Option<Occluder>) -> std::borrow::Cow<'_, [Batch]> {
+    let Some(o) = from else { return std::borrow::Cow::Borrowed(&scene.batches) };
     let mut out = scene.batches[o.batch.min(scene.batches.len())..].to_vec();
     if let Some(Batch::Instances { range, .. }) = out.first_mut() {
         range.start = o.instance.min(range.end);
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// 把第 at 项所在的批次从它那里切开，返回从它开始的是第几批
@@ -256,6 +286,10 @@ fn beyond(r: Rect, outer: u32, nodes: &[NodeGpu]) -> Rect {
 }
 
 impl Painted {
+    pub fn regions(&mut self) -> &mut Vec<Region> {
+        &mut self.tiles.regions
+    }
+
     /// 目标里的内容不作数了（换了目标、贴图集重来、图片放掉了）
     pub fn forget(&mut self) {
         *self = Self::default();
@@ -267,13 +301,16 @@ impl Painted {
         // 目标不作数了（forget）的话上一帧的也没留着，重放的帧照样从场景里取
         let kept = now.same && self.valid;
         let fresh = if kept { std::mem::take(&mut self.items) } else { items(now.batches) };
-        let plan = if comparable {
+        let mut plan = if comparable {
             let (d, first) = self.changed(now, &fresh);
             self.choose(now, &fresh, d, first)
         } else {
             (self.saved, self.calm) = (None, (usize::MAX, 0));
             Plan::WHOLE
         };
+        let mut tiles = std::mem::take(&mut self.tiles);
+        tiles.update(self, now, &fresh, &mut plan);
+        self.tiles = tiles;
         self.items = fresh;
         if !kept {
             self.instances.clone_from(&now.scene.instances);
@@ -334,6 +371,7 @@ impl Painted {
             (Some((k, was)), Some(key), Some(c)) => k == key && c.draw.unchanged(&**was, now.at.saturating_duration_since(c.born).as_secs_f64()),
             _ => false,
         };
+        let mut matched = (fresh.len(), 0);
         if !now.same {
             let eq = |a: &Item, b: &Item| match (a, b) {
                 (Item::Instance(i, x), Item::Instance(j, y)) => {
@@ -343,7 +381,11 @@ impl Painted {
                 (Item::Custom(i), Item::Custom(j)) => same_custom(*i as usize, *j as usize),
                 // 层里的内容变没变另看（下面）
                 (Item::Flat(i), Item::Flat(j)) => match (self.flats.get(*i as usize), now.flats.get(*j as usize)) {
-                    (Some(a), Some(b)) => (a.layer, a.aux, a.outer) == (b.layer, b.aux, b.outer) && a.range == b.range,
+                    (Some(a), Some(b)) => (a.layer, a.aux, a.outer) == (b.layer, b.aux, b.outer) && (a.range == b.range
+                        // 整层仍在同一绘制位置时，图元增删的范围由层内差分给出。
+                        || a.full_layer && b.full_layer && now.tables.is_some()
+                        // 分段因前面增删整体平移时，未改动的后段直接匹配。
+                        || now.tables.is_some_and(|t| t.shifted_match(b.layer, &a.range, &b.range))),
                     _ => false,
                 },
                 _ => false,
@@ -352,6 +394,7 @@ impl Painted {
             let n = old.len().min(fresh.len());
             let head = old.iter().zip(fresh).take_while(|(a, b)| eq(a, b)).count();
             let tail = old.iter().rev().zip(fresh.iter().rev()).take(n - head).take_while(|(a, b)| eq(a, b)).count();
+            matched = (head, tail);
             if head < old.len().max(fresh.len()) {
                 first = head;
             }
@@ -384,9 +427,21 @@ impl Painted {
                 Item::Flat(i) => {
                     let Some(f) = now.flats.get(*i as usize) else { continue };
                     if moved(f.outer) {
-                        Some(beyond(f.whole, f.outer, &self.nodes))
+                        // 前后缀的 Flat 索引可以不同。中间未匹配的旧项上面已经并入。
+                        let old = if now.same {
+                            self.flats.get(*i as usize)
+                        } else if n < matched.0 || n >= fresh.len() - matched.1 {
+                            let pos = if n < matched.0 { n } else { self.items.len() - (fresh.len() - n) };
+                            match self.items[pos] {
+                                Item::Flat(j) => self.flats.get(j as usize),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        Some(old.map_or(EMPTY, |was| beyond(was.whole, was.outer, &self.nodes)))
                     } else {
-                        let (was, is) = now.tables.map_or((EMPTY, EMPTY), |t| t.changed(f.layer));
+                        let (was, is) = now.tables.map_or((EMPTY, EMPTY), |t| t.changed_in(f.layer, f.range.clone()));
                         let (was, is) = (beyond(was, f.outer, &self.nodes), beyond(is, f.outer, now.nodes));
                         if !empty(was) || !empty(is) {
                             d = union(d, union(was, is));
@@ -472,12 +527,86 @@ pub(super) fn touching(scene: &Scene, range: std::ops::Range<u32>, nodes: &[Node
     }
 }
 
-/// 重画 r（x、y、宽、高）时，平表界面的这一段里要画哪一段
-pub(super) fn touching_flat(u: &FlatUse, nodes: &[NodeGpu], r: [u32; 4]) -> std::ops::Range<u32> {
-    let l = u.layer.borrow();
-    let [dx, dy] = nodes.get(l.outer() as usize).filter(|_| l.outer() != 0).map_or([0.0; 2], NodeGpu::offset);
-    let [x0, y0, x1, y1] = rect_f32(r);
-    flat::touching(&l, u.range.clone(), [x0 - dx, y0 - dy, x1 - dx, y1 - dy])
+impl Painted {
+    /// 重画 r（x、y、宽、高）时，平表界面的这一段里要画哪一段
+    pub fn touching_flat(&self, index: usize, u: &FlatUse, nodes: &[NodeGpu], r: [u32; 4]) -> std::ops::Range<u32> {
+        let l = u.layer.borrow();
+        let [dx, dy] = nodes.get(l.outer() as usize).filter(|_| l.outer() != 0).map_or([0.0; 2], NodeGpu::offset);
+        let [x0, y0, x1, y1] = rect_f32(r);
+        let local = [x0 - dx, y0 - dy, x1 - dx, y1 - dy];
+        if let Some(rects) = self.flats.get(index).and_then(|f| f.bounds(&self.flat_bounds)) {
+            let hit = |&rect: &Rect| !empty(intersect(rect, local));
+            let Some(first) = rects.iter().position(hit) else { return u.range.start..u.range.start };
+            let last = rects.iter().rposition(hit).unwrap_or(first);
+            return u.range.start + first as u32..u.range.start + last as u32 + 1;
+        }
+        flat::touching(&l, u.range.clone(), local)
+    }
+
+    /// 重画 r（x、y、宽、高）时，平表界面的这一段里要画哪些子段（按 CHUNK_SIZE 跳过中间不相交的块）
+    pub fn touching_flat_ranges(&self, index: usize, u: &FlatUse, nodes: &[NodeGpu], r: [u32; 4], out: &mut Vec<std::ops::Range<u32>>) {
+        out.clear();
+        let l = u.layer.borrow();
+        let [dx, dy] = nodes.get(l.outer() as usize).filter(|_| l.outer() != 0).map_or([0.0; 2], NodeGpu::offset);
+        let [x0, y0, x1, y1] = rect_f32(r);
+        let local = [x0 - dx, y0 - dy, x1 - dx, y1 - dy];
+        let key = self.flats.get(index).filter(|f| f.layer == l.id && f.range == u.range);
+        if let Some(f) = key {
+            if empty(intersect(f.whole, local)) {
+                return;
+            }
+            let rects = f.bounds(&self.flat_bounds);
+            let push_range = |out: &mut Vec<std::ops::Range<u32>>, range: std::ops::Range<u32>| {
+                if range.is_empty() {
+                    return;
+                }
+                if let Some(prev) = out.last_mut()
+                    && prev.end == range.start
+                {
+                    prev.end = range.end;
+                } else {
+                    out.push(range);
+                }
+            };
+            if !f.chunks.is_empty() {
+                let len = u.range.len();
+                for (c_idx, &chunk_rect) in self.flat_chunks[f.chunks.clone()].iter().enumerate() {
+                    if empty(intersect(chunk_rect, local)) {
+                        continue;
+                    }
+                    let c_start = c_idx * flat::CHUNK_SIZE;
+                    let c_end = (c_start + flat::CHUNK_SIZE).min(len);
+                    let sub = if let Some(rects) = rects {
+                        let hit = |&rect: &Rect| !empty(intersect(rect, local));
+                        let slice = &rects[c_start..c_end];
+                        match slice.iter().position(hit) {
+                            None => u.range.start..u.range.start,
+                            Some(first) => {
+                                let last = slice.iter().rposition(hit).unwrap_or(first);
+                                u.range.start + (c_start + first) as u32..u.range.start + (c_start + last + 1) as u32
+                            }
+                        }
+                    } else {
+                        flat::touching(&l, (u.range.start + c_start as u32)..(u.range.start + c_end as u32), local)
+                    };
+                    push_range(out, sub);
+                }
+                return;
+            }
+            if let Some(rects) = rects {
+                let hit = |&rect: &Rect| !empty(intersect(rect, local));
+                if let Some(first) = rects.iter().position(hit) {
+                    let last = rects.iter().rposition(hit).unwrap_or(first);
+                    out.push(u.range.start + first as u32..u.range.start + last as u32 + 1);
+                }
+                return;
+            }
+        }
+        let sub = flat::touching(&l, u.range.clone(), local);
+        if !sub.is_empty() {
+            out.push(sub);
+        }
+    }
 }
 
 /// 这几个模糊精灵里有碰得到 r 的
@@ -562,6 +691,20 @@ mod tests {
     }
 
     #[test]
+    fn moving_and_shrinking_flat_clears_old_extent() {
+        let mut p = Painted::default();
+        let mut scene = Scene::default();
+        scene.batches.push(Batch::Flat { index: 0 });
+        let mut step = |dx, right| {
+            let key = FlatKey { layer: 42, range: 0..1, full_layer: true, aux: AuxTexture::None, outer: 1, whole: [10., 10., right, 30.], cached: 0..0, chunks: 0..0 };
+            let nodes = [NodeGpu::ROOT, NodeGpu { pose: [dx, 0., 1., 0.], ..NodeGpu::ROOT }];
+            p.plan(&Now { scene: &scene, batches: &scene.batches, nodes: &nodes, customs: &[], flats: &[key], tables: None, at: Instant::now(), clear: CLEAR, size: SIZE, same: false }).region
+        };
+        step(0., 110.);
+        assert_eq!(step(10., 50.), Some([10, 10, 100, 20]));
+    }
+
+    #[test]
     fn a_moving_layer_damages_where_it_was_and_where_it_is() {
         let mut p = Painted::default();
         let mut s = scene(&[quad(0.0, 0.0, 800.0, 600.0, 0.0)]);
@@ -627,6 +770,73 @@ mod tests {
     }
 
     /// 只画碰得到的那一段
+    #[test]
+    fn cached_ranges_match_direct_culling_and_fallback() {
+        use crate::flat::{flat_kind, FlatInst, FlatLayer, FlatNode};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut layer = FlatLayer::default();
+        layer.nodes[0].rect[0] = 1.0;
+        layer.clips[0].rect = [0.0, 0.0, 800.0, 600.0];
+        for i in 0..16 {
+            layer.nodes.push(FlatNode { rect: [i as f32 * 30.0, 30.0, 18.0, 25.0], ..FlatNode::zeroed() });
+            layer.insts.push(FlatInst::cover(i + 1, flat_kind::BOX, 0));
+        }
+        let u = FlatUse { layer: Rc::new(RefCell::new(layer)), aux: AuxTexture::None, range: 2..14 };
+        let mut shifted = NodeGpu::ROOT;
+        shifted.pose[0] = 12.5;
+        let nodes = [NodeGpu::ROOT, shifted];
+        let mut painted = Painted::default();
+        for prefix in [10, 4096] {
+            painted.flat_bounds.resize(prefix, EMPTY);
+            painted.flat_chunks.clear();
+            let key = FlatKey::of(&u, &mut painted.flat_bounds, &mut painted.flat_chunks);
+            assert_eq!(key.bounds(&painted.flat_bounds).is_some(), prefix == 10);
+            painted.flats = vec![key];
+            for x in (0..500).step_by(7) {
+                let r = [x, 25, 43, 35];
+                let local = [x as f32 - 12.5, 25.0, x as f32 + 30.5, 60.0];
+                let direct = flat::touching(&u.layer.borrow(), u.range.clone(), local);
+                assert_eq!(painted.touching_flat(0, &u, &nodes, r), direct);
+            }
+        }
+    }
+
+    #[test]
+    fn large_flat_layer_skips_untouched_middle_chunks() {
+        use crate::flat::{flat_kind, FlatInst, FlatLayer, FlatNode};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut layer = FlatLayer::default();
+        layer.nodes[0].rect[0] = 1.0;
+        layer.clips[0].rect = [0.0, 0.0, 800.0, 600.0];
+        // 0: 命中左上角的背景/卡片；1..2000: 在下方远离脏区；2000: 命中左上角的光标
+        layer.nodes.push(FlatNode { rect: [10.0, 10.0, 20.0, 20.0], ..FlatNode::zeroed() });
+        layer.insts.push(FlatInst::cover(1, flat_kind::BOX, 0));
+        for i in 1..2000u32 {
+            layer.nodes.push(FlatNode { rect: [10.0, 400.0 + (i % 10) as f32, 20.0, 10.0], ..FlatNode::zeroed() });
+            layer.insts.push(FlatInst::cover(i + 1, flat_kind::BOX, 0));
+        }
+        layer.nodes.push(FlatNode { rect: [15.0, 12.0, 2.0, 16.0], ..FlatNode::zeroed() });
+        layer.insts.push(FlatInst::cover(2001, flat_kind::BOX, 0));
+
+        let u = FlatUse { layer: Rc::new(RefCell::new(layer)), aux: AuxTexture::None, range: 0..2001 };
+        let mut painted = Painted::default();
+        let key = FlatKey::of(&u, &mut painted.flat_bounds, &mut painted.flat_chunks);
+        assert_eq!(key.whole, [8.0, 8.0, 32.0, 421.0]);
+        assert!(!key.chunks.is_empty());
+        painted.flats = vec![key];
+
+        let mut out = Vec::new();
+        painted.touching_flat_ranges(0, &u, &[NodeGpu::ROOT], [10, 10, 15, 20], &mut out);
+        assert_eq!(out, vec![0..1, 2000..2001]);
+
+        painted.touching_flat_ranges(0, &u, &[NodeGpu::ROOT], [700, 500, 20, 20], &mut out);
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn culling_trims_both_ends() {
         let s = scene(&[quad(0.0, 0.0, 10.0, 10.0, 0.0), quad(100.0, 0.0, 10.0, 10.0, 0.0), quad(400.0, 0.0, 10.0, 10.0, 0.0), quad(120.0, 0.0, 10.0, 10.0, 0.0), quad(700.0, 0.0, 10.0, 10.0, 0.0)]);

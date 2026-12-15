@@ -57,8 +57,12 @@ impl<T: Pod + PartialEq> Table<T> {
     /// 整个比一遍，把不一样的那一段传上去，返回贴图换没换
     fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, now: &[T]) -> bool {
         let grew = self.fit(device, label, now.len());
-        if let Some((a, b)) = differing(&self.copy, now) {
+        let mut any = false;
+        for_each_diff_span(&self.copy, now, 32, |a, b| {
             self.send(queue, now, a, b);
+            any = true;
+        });
+        if any || self.copy.len() != now.len() {
             self.copy.clear();
             self.copy.extend_from_slice(now);
         }
@@ -127,6 +131,12 @@ impl<T: Pod + PartialEq> Table<T> {
             part(r0, 1, a % per, (b - 1) % per + 1);
             return;
         }
+        // 只跨过一条行界且改动很少时，分两次写，避免为两个相邻节点上传两整行。
+        if r1 == r0 + 1 && b - a <= per / 4 {
+            part(r0, 1, a % per, per);
+            part(r1, 1, 0, (b - 1) % per + 1);
+            return;
+        }
         // 最后一行可能不满：整行的一块传，它另传
         let whole = if now.len() >= (r1 + 1) * per { r1 + 1 } else { r1 };
         part(r0, whole - r0, 0, per);
@@ -136,17 +146,52 @@ impl<T: Pod + PartialEq> Table<T> {
     }
 }
 
-/// 两份里不一样的那一段（后一份里的下标，只是变短了的不算）
-fn differing<T: PartialEq>(was: &[T], now: &[T]) -> Option<(usize, usize)> {
-    let same = was.iter().zip(now).take_while(|(x, y)| x == y).count();
-    if same == now.len() {
-        return None;
+/// 相邻或重叠的图元只传一次，分开的区间仍各自比较、上传。
+fn merge_inst_ranges(ranges: &mut Vec<[u32; 2]>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next[0] > prev[1] {
+            return false;
+        }
+        prev[1] = prev[1].max(next[1]);
+        true
+    });
+}
+
+/// 两份里不一样的各段（跳过至少 `min_gap` 个连续相同的元素，避免首尾各改一处时上传整表）
+fn for_each_diff_span<T: PartialEq>(was: &[T], now: &[T], min_gap: usize, mut f: impl FnMut(usize, usize)) {
+    let common = was.len().min(now.len());
+    let mut i = 0usize;
+    while i < common {
+        if was[i] == now[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        let mut same_run = 0usize;
+        i += 1;
+        while i < common {
+            if was[i] == now[i] {
+                same_run += 1;
+                if same_run >= min_gap {
+                    break;
+                }
+            } else {
+                same_run = 0;
+                end = i + 1;
+            }
+            i += 1;
+        }
+        if end == common && now.len() > was.len() {
+            f(start, now.len());
+            return;
+        }
+        f(start, end);
     }
-    if was.len() != now.len() {
-        return Some((same, now.len()));
+    if now.len() > was.len() {
+        f(common, now.len());
     }
-    let tail = was.iter().rev().zip(now.iter().rev()).take_while(|(x, y)| x == y).count();
-    Some((same, now.len() - tail))
 }
 
 struct Gpu {
@@ -158,6 +203,11 @@ struct Gpu {
     group: wgpu::BindGroup,
     /// 这一帧变了的范围：变之前的、变之后的（这一层静止时的窗口坐标）。没变的是空的
     changed: (Rect, Rect),
+    head_changed: bool,
+    dirty_span_end: u32,
+    len_delta: i64,
+    dirty_runs: Vec<(std::ops::Range<u32>, Rect, Rect)>,
+    moved_insts: Vec<(u32, Rect, Rect)>,
     /// 这一帧传过了
     frame: u64,
 }
@@ -167,6 +217,7 @@ pub(super) struct FlatCache {
     layout: wgpu::BindGroupLayout,
     pipeline: Hot<wgpu::RenderPipeline>,
     layers: FastMap<u64, Gpu>,
+    pub(super) dirty: bool,
 }
 
 /// 读三张表的绑定：顶点着色器用 textureLoad 取
@@ -227,7 +278,7 @@ impl FlatCache {
     pub fn new(device: &wgpu::Device, [globals, atlas, aux]: [&wgpu::BindGroupLayout; 3], format: wgpu::TextureFormat) -> Self {
         let layout = table_layout(device);
         let pipeline = Hot::new(device, || pipeline(device, [globals, atlas, aux, &layout], format));
-        Self { layout, pipeline, layers: FastMap::default() }
+        Self { layout, pipeline, dirty: true, layers: FastMap::default() }
     }
 
     pub fn refresh(&mut self, device: &wgpu::Device, [globals, atlas, aux]: [&wgpu::BindGroupLayout; 3], format: wgpu::TextureFormat) {
@@ -249,17 +300,55 @@ impl FlatCache {
         Some((g.buffer.as_ref()?, &g.group))
     }
 
-    /// 这一帧变了的范围（变之前、变之后）；还没传过的层是空的
-    pub fn changed(&self, id: u64) -> (Rect, Rect) {
-        self.layers.get(&id).map_or((EMPTY, EMPTY), |g| g.changed)
+    pub fn changed_in(&self, id: u64, range: std::ops::Range<u32>) -> (Rect, Rect) {
+        let Some(g) = self.layers.get(&id) else { return (EMPTY, EMPTY) };
+        if g.head_changed {
+            return g.changed;
+        }
+        let (mut was, mut is) = (EMPTY, EMPTY);
+        for (r, r_was, r_is) in &g.dirty_runs {
+            let hit = if r.is_empty() {
+                let pos = r.start;
+                (pos >= range.start && pos < range.end) || (pos == range.end && pos as usize == g.insts.len())
+            } else {
+                range.start < r.end && range.end > r.start
+            };
+            if hit {
+                was = union(was, *r_was);
+                is = union(is, *r_is);
+            }
+        }
+        let start = g.moved_insts.partition_point(|&(idx, _, _)| idx < range.start);
+        for &(idx, o, n) in &g.moved_insts[start..] {
+            if idx >= range.end {
+                break;
+            }
+            was = union(was, o);
+            is = union(is, n);
+        }
+        (was, is)
+    }
+
+    pub fn shifted_match(&self, id: u64, old_range: &std::ops::Range<u32>, new_range: &std::ops::Range<u32>) -> bool {
+        let Some(g) = self.layers.get(&id) else { return false };
+        !g.head_changed
+            && old_range.len() == new_range.len()
+            && new_range.start >= g.dirty_span_end
+            && i64::from(new_range.start) - i64::from(old_range.start) == g.len_delta
     }
 
     /// 一帧开头：各层都还没传，久不画的层放掉
     pub fn begin(&mut self, frame: u64) {
+        self.dirty = false;
         const KEEP: u64 = 600;
         self.layers.retain(|_, g| frame - g.frame < KEEP);
         for g in self.layers.values_mut() {
             g.changed = (EMPTY, EMPTY);
+            g.head_changed = false;
+            g.dirty_span_end = 0;
+            g.len_delta = 0;
+            g.dirty_runs.clear();
+            g.moved_insts.clear();
         }
     }
 
@@ -279,15 +368,33 @@ impl FlatCache {
             let clips = Table::new(device, "flat_clips", CLIPS_PER_ROW, 1);
             let paints = Table::new(device, "flat_paints", PAINTS_PER_ROW, 1);
             let group = bind(&nodes, &clips, &paints);
-            Gpu { buffer: None, insts: Vec::new(), nodes, clips, paints, group, changed: (EMPTY, EMPTY), frame: 0 }
+            Gpu {
+                buffer: None,
+                insts: Vec::new(),
+                nodes,
+                clips,
+                paints,
+                group,
+                changed: (EMPTY, EMPTY),
+                head_changed: false,
+                dirty_span_end: 0,
+                len_delta: 0,
+                dirty_runs: Vec::new(),
+                moved_insts: Vec::new(),
+                frame: 0,
+            }
         });
         if g.frame == frame {
             return;
         }
         g.frame = frame;
         let d = &mut layer.dirt;
+        self.dirty |= d.all || !d.nodes.is_empty() || !d.clips.is_empty() || !d.paints.is_empty() || !d.insts.is_empty()
+            || !d.runs.is_empty() || g.insts.len() != layer.insts.len()
+            || g.nodes.copy.get(HEAD) != layer.nodes.get(HEAD) || g.clips.copy.first() != layer.clips.first();
         let regroup = if d.all || g.insts.len() != layer.insts.len() {
             g.changed = changes(g, layer);
+            g.moved_insts.sort_unstable_by_key(|x| x.0);
             g.send_insts(device, queue, &layer.insts);
             g.nodes.sync(device, queue, "flat_nodes", &layer.nodes) | g.clips.sync(device, queue, "flat_clips", &layer.clips) | g.paints.sync(device, queue, "flat_paints", &layer.paints)
         } else {
@@ -295,8 +402,9 @@ impl FlatCache {
             d.nodes.dedup();
             d.clips.sort_unstable();
             d.paints.sort_unstable();
-            d.insts.sort_unstable();
+            merge_inst_ranges(&mut d.insts);
             g.changed = moved(g, layer);
+            g.moved_insts.sort_unstable_by_key(|x| x.0);
             let d = &layer.dirt;
             for &[a, b] in &d.insts {
                 g.patch_insts(queue, &layer.insts, a as usize, b as usize);
@@ -336,9 +444,13 @@ impl Gpu {
             }));
             self.insts.clear();
         }
-        if let Some((a, b)) = differing(&self.insts, now) {
-            let stride = size_of::<FlatInst>();
+        let stride = size_of::<FlatInst>();
+        let mut any = false;
+        for_each_diff_span(&self.insts, now, 32, |a, b| {
             queue.write_buffer(self.buffer.as_ref().expect("建好了"), (a * stride) as u64, &bytes[a * stride..b * stride]);
+            any = true;
+        });
+        if any {
             self.insts.clear();
             self.insts.extend_from_slice(now);
         }
@@ -358,15 +470,19 @@ impl Gpu {
 }
 
 /// 图元没重排过：只看改过的，画面上变了的范围（变之前、变之后）
-fn moved(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
+fn moved(g: &mut Gpu, now: &FlatLayer) -> (Rect, Rect) {
     let (mut old, mut new) = (EMPTY, EMPTY);
     if g.nodes.copy.get(HEAD) != now.nodes.get(HEAD) || g.clips.copy.first() != now.clips.first() {
+        g.head_changed = true;
         return (edges(g.clips.copy.first()), edges(now.clips.first()));
     }
     let mut add = |a: u32, b: u32| {
         for k in a as usize..(b as usize).min(now.insts.len()) {
-            old = union(old, inst_rect(&g.insts[k], &g.nodes.copy, &g.clips.copy, &g.paints.copy));
-            new = union(new, inst_rect(&now.insts[k], &now.nodes, &now.clips, &now.paints));
+            let old_r = inst_rect(&g.insts[k], &g.nodes.copy, &g.clips.copy, &g.paints.copy);
+            let new_r = inst_rect(&now.insts[k], &now.nodes, &now.clips, &now.paints);
+            g.moved_insts.push((k as u32, old_r, new_r));
+            old = union(old, old_r);
+            new = union(new, new_r);
         }
     };
     for &(_, [a, b]) in &now.dirt.nodes {
@@ -380,8 +496,11 @@ fn moved(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
             add(a, b);
         } else {
             let clip = clip as usize;
-            was = union(was, intersect(edges(g.clips.copy.first()), if clip == 0 { ALL } else { edges(g.clips.copy.get(clip)) }));
-            is = union(is, intersect(edges(now.clips.first()), if clip == 0 { ALL } else { edges(now.clips.get(clip)) }));
+            let w = intersect(edges(g.clips.copy.first()), if clip == 0 { ALL } else { clip_edges(&g.clips.copy, clip) });
+            let i = intersect(edges(now.clips.first()), if clip == 0 { ALL } else { clip_edges(&now.clips, clip) });
+            g.dirty_runs.push((a..b.min(now.insts.len() as u32), w, i));
+            was = union(was, w);
+            is = union(is, i);
         }
     }
     (union(old, was), union(new, is))
@@ -390,12 +509,16 @@ fn moved(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
 const ALL: Rect = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
 
 /// 裁切区里画得到的范围
+fn clip_edges(clips: &[FlatClip], i: usize) -> Rect {
+    edges(clips.get(i).map(|c| c.resolved(clips)).as_ref())
+}
+
 fn edges(c: Option<&FlatClip>) -> Rect {
     c.map_or(EMPTY, |c| [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0])
 }
 
 /// 与上次传的相比，画面上变了的范围（变之前、变之后）
-fn changes(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
+fn changes(g: &mut Gpu, now: &FlatLayer) -> (Rect, Rect) {
     let (same_nodes, same_clips, same_paints) = (g.nodes.copy[..] == now.nodes[..], g.clips.copy[..] == now.clips[..], g.paints.copy[..] == now.paints[..]);
     if same_nodes && same_clips && same_paints && g.insts == now.insts {
         return (EMPTY, EMPTY);
@@ -405,6 +528,8 @@ fn changes(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
     let (mut old, mut new) = (EMPTY, EMPTY);
     // 整层一起变的：表头（外面的动画层、不透明度、裁切区）
     let head = g.nodes.copy.get(HEAD) != now.nodes.get(HEAD) || g.clips.copy.first() != now.clips.first();
+    g.head_changed = head;
+    g.len_delta = now.insts.len() as i64 - g.insts.len() as i64;
     let n = g.insts.len().min(now.insts.len());
     let (front, back) = if head {
         (0, 0)
@@ -418,6 +543,11 @@ fn changes(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
     for i in &now.insts[front..now.insts.len() - back] {
         new = union(new, new_rect(i));
     }
+    let mid_end = (now.insts.len() - back) as u32;
+    g.dirty_span_end = mid_end;
+    if !head && (front < now.insts.len() - back || front < g.insts.len() - back) {
+        g.dirty_runs.push((front as u32..mid_end, old, new));
+    }
     if !(same_nodes && same_clips && same_paints) {
         // 图元没变，它的节点、裁切区、外观变了
         let moved = |i: &FlatInst| {
@@ -430,9 +560,12 @@ fn changes(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
             let paint = if i.paint() == NODE_PAINT { node.paint as usize } else { i.paint() as usize };
             (!same_clips && [node.clip, node.ink, node.group].into_iter().any(|c| g.clips.copy.get(c as usize) != now.clips.get(c as usize))) || (!same_paints && g.paints.copy.get(paint) != now.paints.get(paint))
         };
-        for i in now.insts[..front].iter().chain(&now.insts[now.insts.len() - back..]) {
+        let suffix_start = now.insts.len() - back;
+        for (idx, i) in now.insts[..front].iter().enumerate().chain(now.insts[suffix_start..].iter().enumerate().map(|(k, i)| (suffix_start + k, i))) {
             if moved(i) {
-                (old, new) = (union(old, old_rect(i)), union(new, new_rect(i)));
+                let (o, n) = (old_rect(i), new_rect(i));
+                g.moved_insts.push((idx as u32, o, n));
+                (old, new) = (union(old, o), union(new, n));
             }
         }
     }
@@ -440,7 +573,7 @@ fn changes(g: &Gpu, now: &FlatLayer) -> (Rect, Rect) {
 }
 
 /// 图元画到的范围（这一层静止时的窗口坐标）
-fn inst_rect(i: &FlatInst, nodes: &[FlatNode], clips: &[FlatClip], paints: &[FlatPaint]) -> Rect {
+pub(super) fn inst_rect(i: &FlatInst, nodes: &[FlatNode], clips: &[FlatClip], paints: &[FlatPaint]) -> Rect {
     let Some(n) = nodes.get(i.node as usize) else { return EMPTY };
     let [gx, gy] = clips.get(n.group as usize).filter(|_| n.group > 0.0).map_or([0.0; 2], |g| [g.rect[0], g.rect[1]]);
     let (x, y) = (n.rect[0] + n.shift[0] + gx, n.rect[1] + n.shift[1] + gy);
@@ -452,25 +585,60 @@ fn inst_rect(i: &FlatInst, nodes: &[FlatNode], clips: &[FlatClip], paints: &[Fla
             [x + gx - 3.0, y + gy - 3.0, x + gx + gw + 3.0, y + gy + gh + 3.0]
         }
         flat_kind::SHADOW => {
-            let [dx, dy, sigma, spread] = paints.get(i.paint() as usize).map_or([0.0; 4], |p| p.fill2);
+            let [dx, dy, sigma, spread] = paints.get(if i.paint() == NODE_PAINT { n.paint as usize } else { i.paint() as usize }).map_or([0.0; 4], |p| p.fill2);
             let grow = 3.0 * sigma + spread + 1.0;
             [x + dx - grow, y + dy - grow, x + dx + w + grow, y + dy + h + grow]
         }
         // 节点里的一块
-        flat_kind::BOX if i.rect[2] > 0.0 => {
+        _ if i.rect[2] > 0.0 => {
             let [gx, gy, gw, gh] = i.rect;
             [x + gx - 2.0, y + gy - 2.0, x + gx + gw + 2.0, y + gy + gh + 2.0]
         }
         _ => [x - 2.0, y - 2.0, x + w + 2.0, y + h + 2.0],
     };
-    let clip = |r: Rect, c: usize| clips.get(c).map_or(r, |c| intersect(r, [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0]));
+    let clip = |r: Rect, c: usize| clips.get(c).map_or(r, |c| {
+        let c = c.resolved(clips);
+        intersect(r, [c.rect[0] - 1.0, c.rect[1] - 1.0, c.rect[2] + 1.0, c.rect[3] + 1.0])
+    });
     let r = clip(clip(r, 0), n.clip as usize);
     if empty(r) { EMPTY } else { r }
 }
 
-/// 整层画得到的范围：外面的裁切区（这一层静止时的窗口坐标）
-pub(super) fn whole(layer: &FlatLayer) -> Rect {
-    edges(layer.clips.first())
+pub(super) const CHUNK_SIZE: usize = 64;
+
+/// 平表分段穿插在其他绘制之间。只计入这一段的图元，避免把外层裁切区当作内容。
+pub(super) fn bounds(layer: &FlatLayer, range: std::ops::Range<u32>, cache: &mut Vec<Rect>) -> Rect {
+    bounds_chunked(layer, range, cache, None)
+}
+
+/// 同 [`bounds`]，同时按 [`CHUNK_SIZE`] 收集每块的粗包围盒，供局部重绘跳过中间不相交的块。
+pub(super) fn bounds_chunked(layer: &FlatLayer, range: std::ops::Range<u32>, cache: &mut Vec<Rect>, mut chunks: Option<&mut Vec<Rect>>) -> Rect {
+    let clip = edges(layer.clips.first());
+    let Some(insts) = layer.insts.get(range.start as usize..range.end as usize) else { return clip };
+    // 本帧已有的逐图元范围留给变化分析和各个裁切区使用，超大场景按需重算。
+    let keep = cache.len() + insts.len() <= 4096;
+    if keep {
+        cache.reserve(insts.len());
+    }
+    if let Some(c) = chunks.as_deref_mut() {
+        c.reserve(insts.len().div_ceil(CHUNK_SIZE));
+    }
+    let mut whole = EMPTY;
+    for chunk in insts.chunks(CHUNK_SIZE) {
+        let mut chunk_rect = EMPTY;
+        for inst in chunk {
+            let rect = inst_rect(inst, &layer.nodes, &layer.clips, &layer.paints);
+            if keep {
+                cache.push(rect);
+            }
+            chunk_rect = union(chunk_rect, rect);
+        }
+        if let Some(c) = chunks.as_deref_mut() {
+            c.push(chunk_rect);
+        }
+        whole = union(whole, chunk_rect);
+    }
+    whole
 }
 
 /// 重画 r（这一层静止时的窗口坐标）时，这一段图元里要画哪一段：掐掉头尾碰不到它的
@@ -479,5 +647,115 @@ pub(super) fn touching(layer: &FlatLayer, range: std::ops::Range<u32>, r: Rect) 
     match range.clone().find(|i| hit(i)) {
         None => range.start..range.start,
         Some(a) => a..range.rev().find(|i| hit(i)).map_or(a, |b| b + 1),
+    }
+}
+
+/// 只有一个图元的全屏纯色底层直接作为清屏色，局部更新时由 wipe 填充。
+pub(super) fn background(layer: &FlatLayer, index: u32, [w, h]: [u32; 2]) -> Option<crate::Srgba> {
+    let i = layer.insts.get(index as usize)?;
+    let n = layer.nodes.get(i.node as usize)?;
+    let paint = if i.paint() == NODE_PAINT { n.paint as usize } else { i.paint() as usize };
+    let p = layer.paints.get(paint)?;
+    if i.kind() != flat_kind::BOX || i.rect[2] > 0.0 || layer.outer() != 0 || layer.nodes[HEAD].rect[1] != 1.0
+        || n.group != 0.0 || n.shift != [0.0; 2] || n.opacity != 1.0 || n.rect != [0.0, 0.0, w as f32, h as f32]
+        || p.fill[3] != 1.0 || p.border != [0.0; 4] || p.radii != [0.0; 4] {
+        return None;
+    }
+    for id in [0, n.clip as usize] {
+        let clip = layer.clips.get(id)?;
+        if clip.edge != [0.0; 4] || clip.rect[0] > 0.0 || clip.rect[1] > 0.0 || clip.rect[2] < w as f32 || clip.rect[3] < h as f32 {
+            return None;
+        }
+    }
+    let [r, g, b, a] = p.fill;
+    Some(crate::Srgba { r, g, b, a })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn adjacent_quads_form_one_upload_range() {
+        let mut ranges = (0..2000).map(|i| [i, i + 1]).collect();
+        merge_inst_ranges(&mut ranges);
+        assert_eq!(ranges, [[0, 2000]]);
+    }
+
+    #[test]
+    fn overlapping_inst_ranges_merge_without_bridging_gaps() {
+        let mut ranges = vec![[9, 10], [2, 4], [0, 5], [4, 7], [0, 5], [7, 8]];
+        merge_inst_ranges(&mut ranges);
+        assert_eq!(ranges, [[0, 8], [9, 10]]);
+    }
+
+    fn layer() -> FlatLayer {
+        let mut layer = FlatLayer::default();
+        let rect = [0.0, 0.0, 800.0, 600.0];
+        layer.set_head(0, 1.0, FlatClip { rect, edge: [0.0; 4] });
+        layer.nodes.push(FlatNode { rect, opacity: 1.0, ..FlatNode::zeroed() });
+        layer.paints[0].fill = [0.5, 0.25, 0.75, 1.0];
+        layer.insts.push(FlatInst::cover(1, flat_kind::BOX, NODE_PAINT));
+        layer
+    }
+
+    #[test]
+    fn appending_to_a_large_flat_only_damages_the_added_quad() {
+        use crate::renderer::Renderer;
+        use crate::scene::{AuxTexture, FlatUse, Scene};
+        use crate::sway::NodeGpu;
+        let _gpu = crate::check::gpu();
+        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL);
+        let Ok(mut renderer) = Renderer::new(&mut None, None, [800, 600], backends, false) else { return };
+        let mut l = layer();
+        l.insts.resize(513, l.insts[0]);
+        let layer = std::rc::Rc::new(std::cell::RefCell::new(l));
+        let mut scene = Scene::default();
+        scene.push_flat(FlatUse { layer: layer.clone(), aux: AuxTexture::None, range: 0..513 });
+        let mut frame = |n, scene: &Scene| {
+            renderer.flats.begin(n);
+            renderer.flats.sync(&renderer.gpu.device, &renderer.gpu.queue, &mut layer.borrow_mut(), n);
+            renderer.plan(scene, &scene.batches, &[NodeGpu::ROOT], Default::default(), [800, 600], false).region
+        };
+        frame(1, &scene);
+        let mut extra = FlatInst::cover(1, flat_kind::BOX, NODE_PAINT);
+        extra.rect = [100., 50., 20., 10.];
+        layer.borrow_mut().insts.push(extra);
+        scene.flats[0].range.end += 1;
+        assert_eq!(frame(2, &scene), Some([98, 48, 24, 14]));
+        layer.borrow_mut().insts.pop();
+        scene.flats[0].range.end -= 1;
+        assert_eq!(frame(3, &scene), Some([98, 48, 24, 14]));
+    }
+
+    #[test]
+    fn only_solid_unclipped_background_becomes_clear() {
+        let mut l = layer();
+        let check = |l: &FlatLayer| background(l, 0, [800, 600]);
+        assert_eq!(check(&l).unwrap().g, 0.25);
+        assert!(background(&l, 0, [801, 600]).is_none());
+        l.paints[0].radii[0] = 1.0;
+        assert!(check(&l).is_none());
+        l.paints[0].radii[0] = 0.0;
+        l.clips[0].rect[2] -= 0.5;
+        assert!(check(&l).is_none());
+        l.clips[0].rect[2] = 800.0;
+        l.nodes[1].opacity = 0.9;
+        assert!(check(&l).is_none());
+        l.nodes[1].opacity = 1.0;
+        l.nodes[1].group = 1.0;
+        assert!(check(&l).is_none());
+    }
+
+    #[test]
+    fn damage_uses_only_the_drawn_range_with_motion_and_clipping() {
+        let mut l = layer();
+        l.clips.push(FlatClip::pose([20.0, 5.5], 1.0));
+        l.clips.push(FlatClip::local([0.0, 0.0, 40.0, 40.0], 1, [0.0; 2]));
+        l.nodes.push(FlatNode { rect: [10.0, 10.0, 50.0, 20.0], group: 1.0, clip: 2.0, ..l.nodes[1] });
+        l.insts.push(FlatInst::cover(2, flat_kind::BOX, 0));
+        assert_eq!(bounds(&l, 1..2, &mut Vec::new()), [28.0, 13.5, 61.0, 37.5]);
+        assert_eq!(bounds(&l, 0..2, &mut Vec::new()), [-1.0, -1.0, 801.0, 601.0]);
     }
 }

@@ -426,6 +426,7 @@ impl AndroidState {
     /// 进程还在、Activity 被销毁又重建：新壳从默认状态开始，把之前交代过的再交代一遍。
     /// 不然聚焦着的输入框拿不到输入连接，键盘打字没有去处
     pub(crate) fn activity_recreated(&self) {
+        self.vsync_pending.set(false);
         let Some(java) = java() else { return };
         java.set_status_bar_style(STATUS_BAR_STYLE.load(Ordering::Relaxed));
         if let Some(pane) = self.pane() {

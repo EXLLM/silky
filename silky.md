@@ -50,7 +50,7 @@
 
 超标的文件和超长的函数都拆完了。白名单里只剩两张数据表：`i18n/en.rs`（英文翻译）和 `silky_sky` 的 `preset`（天空预设参数）。
 
-已经拆完的：`data/store.rs` → `data/settings/` + `data/store/`，`silky_flat/engine.rs` → `engine/`，`ai/agent.rs` → `ai/agent/`，`view/mod.rs` → `view/world.rs`（ChatRoot）+ `view/chat_view/`（ChatView），`silky_flat/pane.rs` → `pane/`，`silky_flat/typeset.rs` → `typeset/`，`view/chat/` 的 `turn.rs`、`render.rs`、`md_render.rs` → 各自的目录，`rise/text.rs` → `rise/text/`，`silky_sky/forest.rs` → `forest/`；`ai/backend.rs`、`motion/scroll.rs`、`text/markdown.rs`、`text/message.rs`、`studio/pages.rs`、`view/vn/mod.rs`、`silky_flat/check.rs`、`renderer/mod.rs`、`silky_sky/sky.rs`、`silky-ai-hd/src/net.rs` → 各自的目录（这一批由 haiku 按步骤拆、逐项验收）。
+已经拆完的：`data/store.rs` → `data/settings/` + `data/store/`，`silky_flat/engine.rs` → `engine/`，`ai/agent.rs` → `ai/agent/`，`view/mod.rs` → `view/world.rs`（ChatRoot）+ `view/chat_view/`（ChatView），`silky_flat/pane.rs` → `pane/`，`silky_flat/typeset.rs` → `typeset/`，`view/chat/` 的 `turn.rs`、`render.rs`、`md_render.rs` → 各自的目录，`rise/text.rs` → `rise/text/`，`silky_sky/forest.rs` → `forest/`；`ai/backend.rs`、`motion/scroll.rs`、`text/markdown.rs`、`text/message.rs`、`studio/pages.rs`、`view/vn/mod.rs`、`silky_flat/check.rs`、`renderer/mod.rs`、`silky_sky/sky.rs`、`silky-ai-hd/src/net.rs` → 各自的目录（这一批由 gemini 按步骤拆、逐项验收）。
 
 长函数（`renderer::draw`、`solve::flex`、`moc3::parse`、`gpu::new`、`Forest::new`、`Woods::new`）只用「提取函数」拆：连续的一段原样搬进有名字的小函数，用到的变量变参数、算出来的变返回值。每个都做了拆前拆后的等价检查：确定输出的函数把输出逐字节比（`Woods::new` 的几何、`moc3::parse` 对 13 个真模型和 2600 个变异输入的解析结果、`flex` 对 120 个随机布局的结果），画界面的拿 `SILKY_GOLD` 的截图逐像素比；只建显卡资源的（`gpu::new`、`Forest::new`）只能靠测试和看画面。
 

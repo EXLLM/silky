@@ -1,6 +1,6 @@
 //! iOS 唯一的全屏窗口
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -82,6 +82,8 @@ pub(crate) struct WindowInner {
     handler: RefCell<Option<Box<dyn PaneEvents>>>,
     pub(crate) text: RefCell<TextSession>,
     pub(crate) gestures: RefCell<TouchReader>,
+    hold_gen: Cell<u64>,
+    hold_target: Cell<Option<Instant>>,
     view: Retained<SilkyView>,
     keyboard_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
@@ -103,6 +105,8 @@ impl WindowInner {
             handler: RefCell::new(None),
             text: RefCell::default(),
             gestures: RefCell::new(TouchReader::new()),
+            hold_gen: Cell::new(0),
+            hold_target: Cell::new(None),
             view: view.retain(),
             keyboard_observers: observe_keyboard(),
         })
@@ -204,17 +208,59 @@ impl WindowInner {
         self.poll_gestures();
         self.with_handler(|h| h.frame());
         text_input::sync_after_frame(self);
-        if animating || self.gestures.borrow().pending_since().is_some() {
+        if animating {
             request_frame();
+        } else {
+            self.sync_hold_timer();
         }
     }
 
-    /// 等长按的手势：每帧检查一次（手指按着不动时才有，时间很短）
-    fn poll_gestures(&self) {
+    /// 按手势等待长按的时刻安排或取消一次性定时器，不在等待期间每帧空转 DisplayLink
+    pub(crate) fn sync_hold_timer(&self) {
+        let Some(since) = self.gestures.borrow().pending_since() else {
+            self.hold_gen.set(self.hold_gen.get().wrapping_add(1));
+            self.hold_target.set(None);
+            return;
+        };
+        let deadline = since + crate::gestures::tuning().hold;
+        if self.hold_target.get() == Some(deadline) {
+            return;
+        }
+        let gen = self.hold_gen.get().wrapping_add(1);
+        self.hold_gen.set(gen);
+        self.hold_target.set(Some(deadline));
+        let delay = deadline.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            self.hold_target.set(None);
+            if self.poll_gestures() {
+                request_frame();
+            }
+            return;
+        }
+        if let Ok(when) = dispatch2::DispatchTime::try_from(delay) {
+            let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                let Some(pane) = state().and_then(|s| s.pane()) else { return };
+                if pane.hold_gen.get() != gen {
+                    return;
+                }
+                pane.hold_target.set(None);
+                if pane.poll_gestures() {
+                    request_frame();
+                } else {
+                    pane.sync_hold_timer();
+                }
+            });
+        }
+    }
+
+    /// 等长按的手势；返回是否有事件派出
+    fn poll_gestures(&self) -> bool {
         let events = self.gestures.borrow_mut().poll(Instant::now());
+        let any = !events.is_empty();
         for e in events {
             self.dispatch(e);
         }
+        any
     }
 }
 

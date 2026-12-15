@@ -347,6 +347,23 @@ fn platform_ime_event_trace() {
 }
 
 #[test]
+fn refocusing_after_preedit_without_end_accepts_keys() {
+    let _one = crate::check::gpu();
+    Headless::with_virtual_time(|| {
+        let t = Test::new(vec![Edit::line("A"), Edit::line("B")]);
+        gpu_or_return!(t);
+        t.press(200.0, 0);
+        t.ime(|h| h.apply(ImeEdit::Preedit { range: None, text: "ni", cursor: Some(2..2) }));
+        t.press(200.0, 1);
+        assert!(t.with(|r| r.edits[0].preedit.is_none()));
+        t.press(200.0, 0);
+        t.key("a", true);
+        t.typed("Z");
+        assert_eq!(t.text(0), "Z");
+    });
+}
+
+#[test]
 fn detached_composing_table_blurs() {
     let _one = crate::check::gpu();
     Headless::with_virtual_time(|| {

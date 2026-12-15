@@ -140,19 +140,30 @@ impl Rt {
         self.frame_wanted = true;
     }
 
+    pub(crate) fn clear_frame_wanted(&mut self) {
+        self.frame_wanted = false;
+    }
+
     /// 一段对外的工作（平台回调、任务回来）：最外层结束时跑投递来的、要帧。
     /// 投递来的工作里再进来的深度至少是 2，不会重入这里的循环
     pub(crate) fn update<R>(&mut self, mut pane: Option<&mut Pane>, f: impl FnOnce(&mut Rt, Option<&mut Pane>) -> R) -> R {
         self.depth += 1;
-        let r = f(self, pane.as_deref_mut());
-        if self.depth == 1 {
-            loop {
-                let later = self.inbox.borrow_mut().pop_front();
-                let Some(later) = later else { break };
-                later(self, pane.as_deref_mut());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = f(self, pane.as_deref_mut());
+            if self.depth == 1 {
+                loop {
+                    let later = self.inbox.borrow_mut().pop_front();
+                    let Some(later) = later else { break };
+                    later(self, pane.as_deref_mut());
+                }
             }
-        }
+            r
+        }));
         self.depth -= 1;
+        let r = match res {
+            Ok(r) => r,
+            Err(e) => std::panic::resume_unwind(e),
+        };
         if self.depth == 0 && std::mem::take(&mut self.frame_wanted) {
             match (pane, &mut self.pane) {
                 (Some(pane), _) => pane.request_update(),

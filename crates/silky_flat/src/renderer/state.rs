@@ -52,6 +52,9 @@ pub(crate) struct Renderer {
     pub(super) sampler: wgpu::Sampler,
     pub(super) mono: GpuPage,
     pub(super) color: GpuPage,
+    pub(super) atlas_staging: Option<wgpu::Buffer>,
+    pub(super) atlas_staging_bytes: Vec<u8>,
+    pub(super) scratch_flat_ranges: Vec<std::ops::Range<u32>>,
     pub(super) atlas_group: wgpu::BindGroup,
     pub(super) dummy_group: wgpu::BindGroup,
     pub(super) images: HashMap<u64, ImageTex>,
@@ -216,7 +219,8 @@ impl Renderer {
         let flat_cache = || FlatCache::new(device, [&globals_layout, &atlas_layout, &aux_layout], render_format);
 
         let path_format = gpu.path_format;
-        let path_cache = || PathCache::new(device, path_format);
+        let adapter = &gpu.adapter;
+        let path_cache = || PathCache::new(device, adapter, path_format);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
@@ -276,6 +280,9 @@ impl Renderer {
             sampler,
             mono,
             color,
+            atlas_staging: None,
+            atlas_staging_bytes: Vec::new(),
+            scratch_flat_ranges: Vec::new(),
             atlas_group,
             dummy_group,
             images: HashMap::new(),
@@ -306,7 +313,7 @@ impl Renderer {
         })
     }
 
-    pub(crate) fn resize(&mut self, size: [u32; 2]) {
+    pub(crate) fn resize(&mut self, size: [u32; 2]) -> bool {
         let (w, h) = (size[0].max(1), size[1].max(1));
         // 帧率上限改了：换呈现方式（与尺寸一样要重新配置交换链）
         let mode = present_mode(&self.present_modes, self.mailbox, crate::frame_limit::free_running());
@@ -317,7 +324,9 @@ impl Renderer {
             // 尺寸变了窗口总要重画，提前画好的旧尺寸的那一帧不要了
             self.ahead = None;
             self.configure();
+            return true;
         }
+        false
     }
 
     /// 窗口空闲了：放掉下一帧用的时候能重建的贴图与缓冲。下一帧整个重画就是了：
@@ -329,6 +338,7 @@ impl Renderer {
         self.instances = None;
         self.trimmed = true;
         self.blur.trim();
+        self.evict_images(Instant::now());
         if let Some(p) = &mut self.present {
             (p.target, p.saved) = (None, None);
         }

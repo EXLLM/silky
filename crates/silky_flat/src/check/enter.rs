@@ -239,9 +239,11 @@ fn pages_slide_in_and_turn_back_in_the_time_they_have_left() {
     assert!((x(&s) - 300.0).abs() < 0.5, "不跳");
     s.step(1.52);
     assert!((x(&s) - 400.0).abs() < 0.5, "{}", x(&s));
+    let computed = s.e.computed;
     s.e.restart();
     s.show(9.0, false, view(Some(true)));
     assert_eq!(x(&s), 0.0, "重新打开直接到位");
+    assert_eq!(s.e.computed, computed, "沿用尺寸没变的布局缓存");
 }
 
 /// 竖排里按内容定宽的框（回复对话框）装着按百分比撑满、各格按基准分宽的表格：框量出的高度等于表格摆好后的高度。
@@ -285,4 +287,99 @@ fn fit_box_is_as_tall_as_the_table_inside() {
     assert_eq!(boxed[3], doc[3], "框与表格一样高：{boxed:?} / {doc:?}");
     assert_eq!(panel[3], doc[3] + 24.0, "对话框只多出上下内边距");
     assert_eq!(boxed[2], 419.0, "表格撑满对话框的内容宽度");
+}
+
+/// 等高列表跨屏跳转的 CPU 开销。用 --ignored --nocapture 单独跑。
+#[test]
+#[ignore]
+fn compare_list_layout_cost() {
+    for n in [1000, 10000] {
+        for (windowed, rewrite) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut s = stage();
+            let driver = Rc::new(Fixed::default());
+            let view = |ui: &mut Ui<()>| {
+                ui.scroller(&VIEW, 0, driver.clone(), |ui| {
+                    let content = ui.styled(block().h(n as f32 * 40.0));
+                    ui.node(content, 0, |ui| {
+                        let rows = if windowed { ui.in_view(n, 40.0) } else { 0..n };
+                        let at = ui.styled(block().w_full().abs(0.0, rows.start as f32 * 40.0));
+                        ui.node(at, 0, |ui| {
+                            for i in rows {
+                                ui.leaf(&PART, i as u64);
+                            }
+                        });
+                    });
+                });
+            };
+            s.show(0.0, false, view);
+            let mut samples = Vec::new();
+            for i in 1..=110 {
+                let now = i as f64 * 0.1;
+                driver.y.set(if i % 2 == 0 { 5000.0 } else { 12000.0 });
+                let start = std::time::Instant::now();
+                s.step(now);
+                if rewrite || s.e.uncovered() {
+                    s.show(now, false, view);
+                }
+                let elapsed = start.elapsed().as_nanos();
+                assert!(!s.e.uncovered());
+                if i > 10 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            println!("n={n} windowed={windowed} rewrite={rewrite} rows={} p50={}ns p95={}ns", s.e.rows().len(), samples[49], samples[94]);
+        }
+    }
+}
+
+#[test]
+fn clipped_pulse_stops_and_resumes_with_scroll() {
+    let mut s = stage();
+    let driver = Rc::new(Fixed::default());
+    s.show(0.0, false, |ui| {
+        ui.scroller(&VIEW, 0, driver.clone(), |ui| {
+            ui.node(&TALL, 0, |ui| {
+                for k in 0..10 {
+                    ui.node(&ITEM, k, |ui| {
+                        if k == 9 {
+                            ui.pulse();
+                        }
+                    });
+                }
+            });
+        });
+    });
+    assert!(!s.step(1.0));
+    driver.y.set(800.0);
+    s.step(2.0);
+    assert!(s.e.moving() && s.step(2.1));
+    driver.y.set(0.0);
+    s.step(3.0);
+    assert!(!s.e.moving() && !s.step(3.1));
+}
+
+#[test]
+fn many_ghosts_reuse_swapped_slots_and_duplicate_keys() {
+    let mut s = stage();
+    let list = |show| move |ui: &mut Ui<()>| {
+        ui.node(&ROOT, 0, |ui| {
+            ui.leaf(&LINE, 1);
+            if show {
+                for i in 0..80 {
+                    ui.leaf(&GONE, i / 2);
+                }
+            }
+        });
+    };
+    s.show(0.0, false, list(true));
+    let mut slots: Vec<_> = (2..82).map(|i| s.e.slot_of(i)).collect();
+    s.show(1.0, false, list(false));
+    assert_eq!(s.e.ghosts(), 80);
+    s.show(1.1, false, list(true));
+    assert_eq!(s.e.ghosts(), 0);
+    let mut restored: Vec<_> = (2..82).map(|i| s.e.slot_of(i)).collect();
+    slots.sort_unstable();
+    restored.sort_unstable();
+    assert_eq!(slots, restored);
 }

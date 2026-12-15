@@ -91,109 +91,21 @@ const MAX_EVENTS: i32 = 6;
 
 // ———— 形状：距离场与它的一阶、二阶导数（与 glass.wgsl 相同） ————
 
-struct Field {
-    d: f32,
-    g: vec2<f32>,
-    h: mat2x2<f32>,
+// 距离场和融合见 glass_field.wgsl。
+fn merge_radius() -> f32 {
+    return u.look.y;
 }
 
-fn outer2(a: vec2<f32>, b: vec2<f32>) -> mat2x2<f32> {
-    return mat2x2<f32>(a * b.x, a * b.y);
-}
-
-fn box_field(p: vec2<f32>, b: vec2<f32>, r0: f32) -> Field {
-    let r = min(r0, min(b.x, b.y));
-    let a = abs(p);
-    let w = a - b + r;
-    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
-    if (all(w > vec2<f32>(0.0))) {
-        let l = length(w);
-        let n = s * w / l;
-        return Field(l - r, n, (mat2x2<f32>(1.0, 0.0, 0.0, 1.0) - outer2(n, n)) * (1.0 / max(l, 0.5)));
-    }
-    let along_x = w.x > w.y;
-    let g = select(vec2<f32>(0.0, s.y), vec2<f32>(s.x, 0.0), along_x);
-    return Field(max(w.x, w.y) - r, g, mat2x2<f32>(0.0, 0.0, 0.0, 0.0));
-}
-
-fn shape_field(p: vec2<f32>, i: i32) -> Field {
-    let c = p - u.rects[i].xy;
-    let r = u.shapes[i].x;
-    var f = box_field(c, u.rects[i].zw, r);
-    let ring = u.shapes[i].w;
-    if (ring > 0.0) {
-        let inner = box_field(c, max(u.rects[i].zw - ring, vec2<f32>(0.0)), max(r - ring, 0.0));
-        if (-inner.d > f.d) {
-            f = Field(-inner.d, -inner.g, inner.h * -1.0);
-        }
-    }
-    return f;
-}
-
-// 三次多项式的光滑并集（C²），见 glass.wgsl 的 scene
-fn scene(p: vec2<f32>) -> Field {
-    var f = Field(1e5, vec2<f32>(0.0), mat2x2<f32>(0.0, 0.0, 0.0, 0.0));
-    let k = max(u.look.y, 1e-3) * 1.5;
-    let n = i32(u.count);
-    for (var i = 0; i < 8; i += 1) {
-        if (i >= n) {
-            break;
-        }
-        let fi = shape_field(p, i);
-        if (i == 0) {
-            f = fi;
-            continue;
-        }
-        let s = max(k - abs(fi.d - f.d), 0.0) / k;
-        let w = 0.5 * s * s;
-        let dg = fi.g - f.g;
-        let fold = outer2(dg, dg) * (s / k);
-        if (fi.d < f.d) {
-            f = Field(fi.d - k * s * s * s / 6.0, mix(fi.g, f.g, w), fi.h * (1.0 - w) + f.h * w - fold);
-        } else {
-            f = Field(f.d - k * s * s * s / 6.0, mix(f.g, fi.g, w), f.h * (1.0 - w) + fi.h * w - fold);
-        }
-    }
-    return f;
-}
-
-// 距离与混合后的参数（x 为距离，yzw 为高度倍数、倒角倍数、易读性；融合处按权重混合）
-fn scene_lite(p: vec2<f32>) -> vec4<f32> {
-    var d = 1e5;
-    var at = vec3<f32>(0.0);
-    let k = max(u.look.y, 1e-3) * 1.5;
-    let n = i32(u.count);
-    for (var i = 0; i < 8; i += 1) {
-        if (i >= n) {
-            break;
-        }
-        let di = shape_field(p, i).d;
-        let ai = vec3<f32>(u.depth[i / 4][i % 4], u.shapes[i].yz);
-        if (i == 0) {
-            d = di;
-            at = ai;
-            continue;
-        }
-        let s = max(k - abs(di - d), 0.0) / k;
-        let w = 0.5 * s * s;
-        at = select(mix(at, ai, w), mix(ai, at, w), di < d);
-        d = min(d, di) - k * s * s * s / 6.0;
-    }
-    return vec4<f32>(d, at);
+fn shape_params(i: i32) -> vec3<f32> {
+    return vec3<f32>(u.depth[i / 4][i % 4], u.shapes[i].yz);
 }
 
 // ———— 实体 ————
 
-// 圆角方形截面 H(x) = (1 − (1 − x)⁴)^¼ 与它的斜率（x 为离边缘的深度，倒角宽度为 1）
+// 圆角方形截面 H(x) = (1 − (1 − x)⁴)^¼ （x 为离边缘的深度，倒角宽度为 1）
 fn profile_height(x: f32) -> f32 {
     let v = 1.0 - clamp(x, 0.0, 1.0);
     return sqrt(sqrt(max(1.0 - v * v * v * v, 0.0)));
-}
-
-fn profile_slope(x: f32) -> f32 {
-    let v = 1.0 - clamp(x, 0.0, 1.0);
-    let base = max(1.0 - v * v * v * v, 1e-4);
-    return v * v * v * pow(base, -0.75);
 }
 
 fn gap() -> f32 {
@@ -217,16 +129,57 @@ fn top_z(q: vec2<f32>) -> f32 {
     return gap() + u.look.x * lite.y * (u.optics.z + b * profile_height(max(-lite.x, 0.0) / b));
 }
 
-// 顶面在 q 处朝上的单位法线：z = gap + a·h·(W + b·H(−d/b))，∇z = −a·h·H′·∇d（融合处 h 的变化不算）
-fn top_normal(q: vec2<f32>) -> vec3<f32> {
-    let lite = scene_lite(q);
-    let b = bevel_at(lite);
-    let t = max(-lite.x, 0.0);
-    if (t >= b) {
-        return vec3<f32>(0.0, 0.0, 1.0);
+// 返回两列 ∇h、∇(倒角倍数)。两块之间的混合二阶偏导为 q/k，
+// 对材质做方向导数就是 -(g_i-g_j)(材质_i-材质_j)ᵀ q/k。
+fn param_pair(a: SampleField, b: SampleField, q: f32) -> mat2x2<f32> {
+    return outer2(a.g - b.g, b.a.xy - a.a.xy) * q;
+}
+
+fn top_field(p: vec2<f32>) -> SampleField {
+    let n = i32(u.count);
+    let k = max(merge_radius(), 1e-3) * 1.5;
+    if (MANY) { return many(p, n, k); }
+    let a = sample_shape(p, 0);
+    if (n <= 1) { return a; }
+    let b = sample_shape(p, 1);
+    var r: SampleField;
+    var grad: mat2x2<f32>;
+    if (n == 2) {
+        let s = max(k - abs(a.v - b.v), 0.0) / k;
+        let w = 0.5 * s * s;
+        r = plus(times(a, select(1.0-w, w, b.v < a.v)), times(b, select(w, 1.0-w, b.v < a.v)));
+        r.v = min(a.v, b.v) - k*s*s*s/6.0;
+        grad = param_pair(a, b, s/k);
+    } else {
+        let c = sample_shape(p, 2);
+        let f = blend3(vec3<f32>(a.v, b.v, c.v), k);
+        r = plus(plus(times(a, f.w.x), times(b, f.w.y)), times(c, f.w.z));
+        r.v = f.d;
+        grad = param_pair(a, b, f.q.z/k) + param_pair(a, c, f.q.y/k) + param_pair(b, c, f.q.x/k);
     }
-    let f = scene(q);
-    return normalize(vec3<f32>(f.g * (u.look.x * lite.y * profile_slope(t / b)), 1.0));
+    r.dx = vec4<f32>(0.0, 0.0, grad[0].x, grad[1].x);
+    r.dy = vec4<f32>(0.0, 0.0, grad[0].y, grad[1].y);
+    return r;
+}
+
+// z = gap + A(W + bH)。法线 (-∇z,1) 同乘 H³，避免在外缘除以零。
+// H⁴ + (d/b)v³ = 1-v³，倒角以内的平顶仍可能因 A、b 的变化而倾斜。
+fn top_normal(q: vec2<f32>) -> vec3<f32> {
+    let f = top_field(q);
+    let a = u.look.x * f.a.x;
+    let da = u.look.x * vec2<f32>(f.dx.z, f.dy.z);
+    let raw = u.optics.w * f.a.y;
+    let b = max(raw, 1.0);
+    let db = select(vec2<f32>(0.0), u.optics.w * vec2<f32>(f.dx.w, f.dy.w), raw > 1.0);
+    let x = clamp(-f.v / b, 0.0, 1.0);
+    let v = 1.0 - x;
+    let v3 = v*v*v;
+    let h = profile_height(x);
+    let h3 = h*h*h;
+    let xy = a*v3*f.g - h3*(u.optics.z + b*h)*da - a*(1.0-v3)*db;
+    let n = vec3<f32>(xy, h3);
+    if (dot(n,n) < 1e-16) { return vec3<f32>(0.0, 0.0, 1.0); }
+    return normalize(n);
 }
 
 // 侧壁在 q 处朝外的单位法线（水平）

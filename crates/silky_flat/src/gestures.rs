@@ -39,16 +39,29 @@ impl TouchTuning {
     pub const DEFAULT: TouchTuning = TouchTuning { slop: 8.0, hold: Duration::from_millis(400), repeat_gap: Duration::from_millis(300), repeat_reach: 100.0 };
 }
 
-static TUNING: std::sync::Mutex<TouchTuning> = std::sync::Mutex::new(TouchTuning::DEFAULT);
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+static TUNING_SLOP: AtomicU32 = AtomicU32::new(TouchTuning::DEFAULT.slop.to_bits());
+static TUNING_HOLD_NANOS: AtomicU64 = AtomicU64::new(TouchTuning::DEFAULT.hold.as_nanos() as u64);
+static TUNING_REPEAT_GAP_NANOS: AtomicU64 = AtomicU64::new(TouchTuning::DEFAULT.repeat_gap.as_nanos() as u64);
+static TUNING_REPEAT_REACH: AtomicU32 = AtomicU32::new(TouchTuning::DEFAULT.repeat_reach.to_bits());
 
 /// 此刻的手势门槛
 pub fn tuning() -> TouchTuning {
-    *TUNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    TouchTuning {
+        slop: f32::from_bits(TUNING_SLOP.load(Ordering::Relaxed)),
+        hold: Duration::from_nanos(TUNING_HOLD_NANOS.load(Ordering::Relaxed)),
+        repeat_gap: Duration::from_nanos(TUNING_REPEAT_GAP_NANOS.load(Ordering::Relaxed)),
+        repeat_reach: f32::from_bits(TUNING_REPEAT_REACH.load(Ordering::Relaxed)),
+    }
 }
 
 /// 平台读到系统设置后换掉门槛（之后的手势按新的判定）
 pub fn set_tuning(t: TouchTuning) {
-    *TUNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = t;
+    TUNING_SLOP.store(t.slop.to_bits(), Ordering::Relaxed);
+    TUNING_HOLD_NANOS.store(t.hold.as_nanos() as u64, Ordering::Relaxed);
+    TUNING_REPEAT_GAP_NANOS.store(t.repeat_gap.as_nanos() as u64, Ordering::Relaxed);
+    TUNING_REPEAT_REACH.store(t.repeat_reach.to_bits(), Ordering::Relaxed);
 }
 
 /// 一个触点事件换出来的输入：点按最多 4 个（移到、按下、抬起、移出）

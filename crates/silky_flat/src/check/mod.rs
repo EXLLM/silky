@@ -10,7 +10,9 @@
 //! - `zoom_snap`：页面缩放途中对齐到设备像素的几种办法
 
 mod enter;
+mod flex_probe;
 mod incremental;
+mod pose;
 mod random;
 mod rewrap;
 mod rules;

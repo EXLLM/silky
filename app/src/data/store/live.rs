@@ -1,5 +1,6 @@
 //! Store：设置与对话在内存里的权威副本；启动时把它们从磁盘读进来。
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -111,6 +112,7 @@ pub(crate) struct Store {
     /// 原实现每次都从头线性扫一遍 order（每步还要查一次哈希表）
     rank: HashMap<u64, usize>,
     settings_path: Option<PathBuf>,
+    settings_staged: Cell<bool>,
     conv_dir: Option<PathBuf>,
     /// 历史列表的搜索词（小写）：标题或内容里有它的才列出来；空为不筛
     filter: String,
@@ -167,6 +169,7 @@ impl Store {
             scope: 0,
             rank: HashMap::new(),
             settings_path,
+            settings_staged: Cell::new(false),
             conv_dir,
             filter: String::new(),
             disk: Disk::spawn(),
@@ -209,6 +212,7 @@ impl Store {
     /// 从磁盘重新读设置与对话（启动时；从备份还原之后）
     pub(crate) fn read_all(&mut self) {
         self.settings = load_settings(self.settings_path.as_deref());
+        self.settings_staged.set(false);
         let mut all = self.conv_dir.as_deref().map(load_conversations).unwrap_or_default();
         self.trash = all.extract_if(|_, c| c.mark.trashed != 0).collect();
         self.conversations = all;
@@ -399,9 +403,29 @@ impl Store {
         true
     }
 
-    /// 只改设置里的一节（玻璃、页面外观）：拖滑块时每帧都来一次，只拿这一节做比较，不把整份设置
-    /// （角色卡、世界书可以有好几 MB）复制、比较一遍。只用于跟语言、正则、API 配置无关的节（那些见 update_settings）
+    /// 只改设置中与语言、正则、API 配置等联动无关的一节，并排队保存。
     pub(crate) fn update_section<T: Clone + PartialEq>(
+        &mut self,
+        section: impl FnOnce(&mut Settings) -> &mut T,
+        f: impl FnOnce(&mut T),
+    ) -> bool {
+        if !self.change_section(section, f) {
+            return false;
+        }
+        self.send_settings();
+        true
+    }
+
+    /// 拖动时立即更新预览。首次有待保存的改动时返回 true，由界面安排一次延时保存。
+    pub(crate) fn stage_section<T: Clone + PartialEq>(
+        &mut self,
+        section: impl FnOnce(&mut Settings) -> &mut T,
+        f: impl FnOnce(&mut T),
+    ) -> bool {
+        self.change_section(section, f) && self.settings_path.is_some() && !self.settings_staged.replace(true)
+    }
+
+    fn change_section<T: Clone + PartialEq>(
         &mut self,
         section: impl FnOnce(&mut Settings) -> &mut T,
         f: impl FnOnce(&mut T),
@@ -409,14 +433,17 @@ impl Store {
         let part = section(&mut self.settings);
         let before = part.clone();
         f(part);
-        if *part == before {
-            return false;
+        *part != before
+    }
+
+    pub(crate) fn save_staged_settings(&self) {
+        if self.settings_staged.get() {
+            self.send_settings();
         }
-        self.send_settings();
-        true
     }
 
     fn send_settings(&self) {
+        self.settings_staged.set(false);
         if let Some(path) = &self.settings_path {
             self.disk.send(DiskJob::Settings(path.clone(), Box::new(self.settings.clone())));
         }
@@ -536,6 +563,7 @@ impl Store {
     /// 退出前等待排队中的写盘完成（最多 timeout）。界面运行时退出时不会逐个释放实体，
     /// 不等的话刚收到的回复可能还没写进文件进程就结束了
     pub(crate) fn flush(&self, timeout: std::time::Duration) -> bool {
+        self.save_staged_settings();
         let (tx, rx) = mpsc::channel();
         self.disk.send(DiskJob::Flush(tx));
         rx.recv_timeout(timeout).unwrap_or(false)
@@ -543,6 +571,7 @@ impl Store {
 
     /// 攒着的写盘马上开始（写盘线程平时会攒一会儿，见 disk.rs 的 gather），不等它写完
     pub(crate) fn write_now(&self) {
+        self.save_staged_settings();
         let (tx, _) = mpsc::channel();
         self.disk.send(DiskJob::Flush(tx));
     }
@@ -627,6 +656,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        self.save_staged_settings();
         // 关闭通道，写盘线程处理完剩余请求后退出
         self.disk.tx = None;
     }
@@ -645,6 +675,7 @@ impl Store {
             scope: 0,
             rank: HashMap::new(),
             settings_path: None,
+            settings_staged: Cell::new(false),
             conv_dir: None,
             filter: String::new(),
             disk: Disk::spawn(),

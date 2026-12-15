@@ -32,6 +32,8 @@ pub struct FlatView<A: 'static> {
     step: RefCell<Option<StepFn<A>>>,
     /// 占满给的地方（里面自己滚），不按内容定高
     fill: bool,
+    clip_text: Cell<bool>,
+    interpolate_text: bool,
     /// 写过至少一遍
     written: Cell<bool>,
     /// 世界没改也要照新的写一遍（见 rewrite）
@@ -101,15 +103,20 @@ pub type Flat<A> = Rc<FlatView<A>>;
 
 impl<A: 'static> FlatView<A> {
     pub fn new(ts: &Arc<Typesetter>, setup: fn(&mut Engine<A>, &A), view: impl Fn(&A, &mut Ui<A>) + 'static) -> Flat<A> {
-        Self::make(ts, setup, Box::new(view), false)
+        Self::make(ts, setup, Box::new(view), false, false)
     }
 
     /// 占满给的地方：里面自己滚，字按会滚动的画
     pub fn filling(ts: &Arc<Typesetter>, setup: fn(&mut Engine<A>, &A), view: impl Fn(&A, &mut Ui<A>) + 'static) -> Flat<A> {
-        Self::make(ts, setup, Box::new(view), true)
+        Self::make(ts, setup, Box::new(view), true, false)
     }
 
-    fn make(ts: &Arc<Typesetter>, setup: fn(&mut Engine<A>, &A), view: Box<dyn Fn(&A, &mut Ui<A>)>, fill: bool) -> Flat<A> {
+    /// 占满给的地方；文字滚动时由着色器插值，只缓存一个竖直相位。
+    pub fn filling_interpolated(ts: &Arc<Typesetter>, setup: fn(&mut Engine<A>, &A), view: impl Fn(&A, &mut Ui<A>) + 'static) -> Flat<A> {
+        Self::make(ts, setup, Box::new(view), true, true)
+    }
+
+    fn make(ts: &Arc<Typesetter>, setup: fn(&mut Engine<A>, &A), view: Box<dyn Fn(&A, &mut Ui<A>)>, fill: bool, interpolate_text: bool) -> Flat<A> {
         thread_local! {
             static NEXT: Cell<u64> = const { Cell::new(1) };
         }
@@ -122,6 +129,8 @@ impl<A: 'static> FlatView<A> {
             down: Cell::new(false),
             step: RefCell::new(None),
             fill,
+            clip_text: Cell::new(interpolate_text),
+            interpolate_text,
             written: Cell::new(false),
             stale: Cell::new(false),
             focus: FocusKey::new(),
@@ -132,6 +141,19 @@ impl<A: 'static> FlatView<A> {
             waker: RefCell::new(None),
             woken: Cell::new(None),
         })
+    }
+
+    fn text_phases(&self, pane: &Pane) -> bool {
+        !self.interpolate_text && (self.fill || pane.text_phases())
+    }
+
+    fn with_text_phases<R>(&self, pane: &mut Pane, draw: impl FnOnce(&mut Pane) -> R) -> R {
+        pane.with_text_phases_exact(self.text_phases(pane), draw)
+    }
+
+    /// 只在裁切区附近准备文字的位图。
+    pub fn prepare_visible_text_only(&self) {
+        self.clip_text.set(true);
     }
 
     /// 每一帧写之前应用自己先走一步（视图是只读的，逐帧推进的状态在这里走）
@@ -211,7 +233,22 @@ pub(crate) struct Placed {
     sways: Vec<Sway>,
 }
 
+impl Placed {
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.sways.is_empty() && other.sways.is_empty() && self.own_area == other.own_area && self.children == other.children
+    }
+}
+
 impl<A: 'static> TableView<A> {
+    fn paint_nodes(&self, e: &mut Engine<A>, pane: &mut Pane) {
+        if self.view.clip_text.get() {
+            e.paint_visible_text(pane);
+        } else {
+            e.paint(pane);
+            e.nodes();
+        }
+    }
+
     fn solve_table(&self, place: Placement, pane: &mut Pane, rt: &mut Rt, mut fits: impl FnMut(&mut Pane, &mut Rt)) {
         let now = secs(crate::now());
         let view = &self.view;
@@ -225,20 +262,18 @@ impl<A: 'static> TableView<A> {
                 fits(pane, rt);
                 engine.borrow_mut().refit();
                 let mut e = engine.borrow_mut();
-                e.set_scale(pane.scale_factor(), fill || pane.text_phases());
+                e.set_scale(pane.scale_factor(), view.text_phases(pane));
                 e.set_glyph_zoom(pane.glyph_zoom());
                 e.set_snap(pane.snap_by());
                 e.solve(Size::new(Room::Exact(Px(place.size.width)), height));
                 let stale = e.settle(place.rest, place.moved, false);
                 if !stale {
-                    e.paint(pane);
-                    e.nodes();
+                    self.paint_nodes(&mut e, pane);
                 }
                 // 读到的和排好的对不上、滚到了没建的行：再写一遍
                 if !(stale || e.uncovered()) || pass == 3 {
                     if stale {
-                        e.paint(pane);
-                        e.nodes();
+                        self.paint_nodes(&mut e, pane);
                     }
                     break;
                 }
@@ -311,7 +346,11 @@ impl<A: 'static> TableView<A> {
             e.keep_scale(pane.scale_factor());
             e.set_glyph_zoom(pane.glyph_zoom());
             e.set_snap(pane.snap_by());
-            e.set_active(active) | e.tick(now).rewrite | step.is_some_and(|s| s.rewrite)
+            let r = e.set_active(active) | e.tick(now).rewrite | step.is_some_and(|s| s.rewrite);
+            if e.moving() {
+                pane.request_frame();
+            }
+            r
         };
         // 只是动画走了一帧：读过的都没变，表不用重写
         let wrote = !ticking || rewrite;
@@ -321,7 +360,7 @@ impl<A: 'static> TableView<A> {
         wrote
     }
 
-    fn paint_table(&self, placed: &Placed, hovered: bool, pane: &mut Pane, rt: &mut Rt, sub: &mut Children<'_, A>) -> PaintInput<A> {
+    fn paint_table(&self, placed: &Placed, pieces: &[crate::engine::Piece], hovered: bool, pane: &mut Pane, rt: &mut Rt, sub: &mut Children<'_, A>) -> PaintInput<A> {
         let view = &self.view;
         let focus = view.focus;
         let mut keys = SmallVec::new();
@@ -338,43 +377,53 @@ impl<A: 'static> TableView<A> {
             keys.push(KeyLayer::edit(focus));
         }
         let cursor = view.cursor.get();
-        let ime = self.paint_pieces(placed, hovered, pane, rt, sub);
+        let ime = self.paint_pieces(placed, pieces, hovered, pane, rt, sub);
         let outside = view.engine.borrow().has_outside();
         PaintInput { focus, keys, default_focus, cursor, ime, outside }
     }
 
-    fn paint_pieces(&self, placed: &Placed, hovered: bool, pane: &mut Pane, rt: &mut Rt, sub: &mut Children<'_, A>) -> Option<Rect<Px>> {
+    fn paint_pieces(&self, placed: &Placed, pieces: &[crate::engine::Piece], hovered: bool, pane: &mut Pane, rt: &mut Rt, sub: &mut Children<'_, A>) -> Option<Rect<Px>> {
         let Placed { own_area, children, sways } = placed;
         let tick = pane.tick_handle();
-        let (engine, fill) = (self.view.engine.clone(), self.view.fill);
-        let (layer, pieces, paths) = {
+        let view = &self.view;
+        let engine = view.engine.clone();
+        let (layer, paths) = {
             let e = engine.borrow();
             let l = e.layer.clone();
             let paths = !l.borrow().paths.is_empty();
-            (l, e.pieces(), paths)
+            (l, paths)
         };
         engine.borrow_mut().take_cues(pane);
         // 头一段之前也要把表头填好：只有自定义绘制的块也可能在动
         pane.draw_flat(&layer, 0..0, FlatAux::None);
         for p in pieces {
-            match p {
+            match p.clone() {
                 Piece::Insts(r) => pane.draw_flat(&layer, r, if paths { FlatAux::Paths } else { FlatAux::None }),
                 Piece::Draw(i) => {
-                    let (mut at, draw, opacity, clip, seats, blur) = {
+                    let drawn = {
                         let e = engine.borrow();
                         let (at, opacity, clip) = e.drawn(i as usize);
                         let f = e.frame();
-                        (at, f.draws[f.rows[i as usize].draw_index()].clone(), opacity, clip, e.seats(i as usize), e.now_at(i as usize).3)
+                        let far = f.sweeps.is_empty() && clip.is_some_and(|c| !c.bounds.intersects(&at.bounds.inset(Px(-SPILL))));
+                        (opacity > 0.0 && !far).then(|| {
+                            let (chain, clip) = swept(&e, sways, i, clip);
+                            (
+                                at,
+                                f.draws[f.rows[i as usize].draw_index()].clone(),
+                                opacity,
+                                e.part(i as usize),
+                                e.now_at(i as usize).3,
+                                chain,
+                                clip,
+                                e.seats(i as usize),
+                            )
+                        })
                     };
-                    // 看不见的不画（玻璃的影子伸得出去一些）
-                    let far = engine.borrow().frame().sweeps.is_empty() && clip.is_some_and(|c| !c.bounds.intersects(&at.bounds.inset(Px(-SPILL))));
-                    if opacity > 0.0 && !far {
-                        let part = engine.borrow().part(i as usize);
-                        let (chain, clip) = swept(&engine.borrow(), sways, i, clip);
+                    if let Some((mut at, draw, opacity, part, blur, chain, clip, seats)) = drawn {
                         let off = chain.iter().fold(Point::default(), |o, c| o + sways[c.0].offset());
                         (at.bounds, at.exact) = (at.bounds + off, at.exact + off);
                         paint_swept(sways, &chain, pane, &mut |pane| {
-                            with(pane, opacity, clip, |pane| pane.with_text_phases(fill, |pane| off_grid(pane, part, |pane| pane.with_text_blur((blur > 0.05).then_some(blur), |pane| {
+                            with(pane, opacity, clip, |pane| view.with_text_phases(pane, |pane| off_grid(pane, part, |pane| pane.with_text_blur((blur > 0.05).then_some(blur), |pane| {
                                 let _time = crate::profile::span(None, crate::profile::Pass::Draw);
                                 draw(&at, &seats, pane);
                             }))));
@@ -392,16 +441,20 @@ impl<A: 'static> TableView<A> {
                     };
                     // 看不见的也走一遍：它登记的、汇总的外面等着
                     let Some((mut text, mut placed)) = placed else { continue };
-                    let draw = |pane: &mut Pane| with(pane, opacity, clip, |pane| pane.with_text_phases(fill, |pane| off_grid(pane, part, |pane| text.draw(b, &mut placed, pane))));
+                    let draw = |pane: &mut Pane| with(pane, opacity, clip, |pane| view.with_text_phases(pane, |pane| off_grid(pane, part, |pane| text.draw(b, &mut placed, pane))));
                     pane.with_text_blur((blur > 0.05).then_some(blur), draw);
                 }
                 Piece::Embedded(i) => {
-                    let (_, opacity, clip, _) = engine.borrow().now_at(i as usize);
                     if let Some(&(_, id)) = children.iter().find(|g| g.0 == i) {
-                        let part = engine.borrow().part(i as usize);
-                        let (chain, clip) = swept(&engine.borrow(), sways, i, clip);
+                        let (opacity, part, chain, clip) = {
+                            let e = engine.borrow();
+                            let (_, opacity, clip, _) = e.now_at(i as usize);
+                            let part = e.part(i as usize);
+                            let (chain, clip) = swept(&e, sways, i, clip);
+                            (opacity, part, chain, clip)
+                        };
                         paint_swept(sways, &chain, pane, &mut |pane| {
-                            with(pane, opacity, clip, |pane| pane.with_text_phases(fill, |pane| off_grid(pane, part, |pane| sub.paint(id, pane, rt))));
+                            with(pane, opacity, clip, |pane| view.with_text_phases(pane, |pane| off_grid(pane, part, |pane| sub.paint(id, pane, rt))));
                         });
                     }
                 }
@@ -409,9 +462,9 @@ impl<A: 'static> TableView<A> {
                     let e = engine.borrow();
                     let (b, opacity, clip, blur) = e.now_at(i as usize);
                     // 同 Prose：字形带着离整像素的零头连续地走，不然框在滑、字一格一格地跳
-                    if let Some(w) = e.words(i as usize) {
+                    if opacity > 0.0 && let Some(w) = e.words(i as usize) {
                         let part = e.part(i as usize);
-                        with(pane, opacity, clip, |pane| pane.with_text_phases(fill, |pane| off_grid(pane, part, |pane| words(pane, &w, b, blur, e.now))));
+                        with(pane, opacity, clip, |pane| view.with_text_phases(pane, |pane| off_grid(pane, part, |pane| words(pane, &w, b, blur, e.now))));
                     }
                 }
             }
@@ -419,7 +472,11 @@ impl<A: 'static> TableView<A> {
         // 内容在光标底下挪了、换了：悬停跟上。滚着的时候不跟，停下来再看
         let mouse = pane.pointer();
         let at = (hovered && own_area.on_screen(pane).contains(&mouse)).then(|| device(mouse, pane));
-        if !engine.borrow().scrolling() && engine.borrow().hover_stale(at) {
+        let (stale_hover, raw_ime, wake, moving) = {
+            let e = engine.borrow();
+            (!e.scrolling() && e.hover_stale(at), e.typing_at(), e.wake(), e.moving())
+        };
+        if stale_hover {
             let hit = engine.borrow_mut().hover(at, secs(crate::now()));
             if !hit.fires.is_empty() || hit.cursor != self.view.cursor.get() {
                 let view = self.view.clone();
@@ -428,13 +485,12 @@ impl<A: 'static> TableView<A> {
                 });
             }
         }
-        let ime = engine.borrow().typing_at().filter(|_| self.view.focus.is_focused(pane));
-        let wake = engine.borrow().wake();
+        let ime = raw_ime.filter(|_| self.view.focus.is_focused(pane));
         if self.view.woken.replace(wake) != wake {
             let view = self.view.clone();
             pane.defer_after_paint(move |_, rt| crate::typing::sleep_until(&view, wake, tick, rt));
         }
-        if engine.borrow().moving() {
+        if moving {
             pane.request_frame();
         }
         ime
@@ -460,6 +516,21 @@ impl<A: 'static> TableView<A> {
         wrote
     }
 
+    pub(crate) fn needs_place(&self) -> bool {
+        self.view.engine.borrow().needs_place()
+    }
+
+    pub(crate) fn paint_state(&self) -> (SmallVec<[crate::engine::Piece; 8]>, bool, bool) {
+        let e = self.view.engine.borrow();
+        let pieces = e.pieces();
+        let paths = !e.layer.borrow().paths.is_empty();
+        let dynamic = pieces.iter().any(|p| !matches!(p, crate::engine::Piece::Insts(_) | crate::engine::Piece::Embedded(_)))
+            || e.has_cues()
+            || e.hover_due()
+            || e.typing_at().is_some();
+        (pieces, paths, dynamic)
+    }
+
     pub(crate) fn placement(&self, outer: Placement) -> Placement {
         let view = &self.view;
         if view.fill {
@@ -472,7 +543,6 @@ impl<A: 'static> TableView<A> {
 
     pub(crate) fn place(&self, place: Placement, sub: &mut Children<'_, A>, pane: &mut Pane, rt: &mut Rt) -> Placed {
         let engine = self.view.engine.clone();
-        let fill = self.view.fill;
         let off = place.offset;
         let place = Placement {
             moved: Point::new(place.moved.x + f64::from(off.x.0), place.moved.y + f64::from(off.y.0)),
@@ -526,7 +596,7 @@ impl<A: 'static> TableView<A> {
             let chain = engine.borrow().frame().swept(i);
             let offset = chain.iter().fold(off, |offset, &layer| offset + sways[layer].offset());
             in_sways(&sways, &chain, pane, &mut |pane| {
-                pane.with_text_phases(fill, |pane| {
+                self.view.with_text_phases(pane, |pane| {
                     off_grid(pane, part, |pane| {
                         let id = sub.place(row, table.clone(), Placement { rest, moved, size, offset }, pane, rt);
                         children.push((i, id));
@@ -538,11 +608,11 @@ impl<A: 'static> TableView<A> {
         Placed { own_area: mine.expect("表的命中区域已保存"), children, sways }
     }
 
-    pub(crate) fn paint(&self, placed: &Placed, replace: bool, hovered: bool, sub: &mut Children<'_, A>, pane: &mut Pane, rt: &mut Rt) -> PaintInput<A> {
+    pub(crate) fn paint(&self, placed: &Placed, pieces: &[crate::engine::Piece], replace: bool, hovered: bool, sub: &mut Children<'_, A>, pane: &mut Pane, rt: &mut Rt) -> PaintInput<A> {
         if replace {
             self.view.engine.borrow_mut().place_proses(pane);
         }
-        self.paint_table(placed, hovered, pane, rt, sub)
+        self.paint_table(placed, pieces, hovered, pane, rt, sub)
     }
 
     /// 由外往里先看一遍指针事件：点在外面、拖动、抬起。返回有没有拦下，与抬起时等着跑的
@@ -558,6 +628,10 @@ impl<A: 'static> TableView<A> {
                 }
             }
             RawInput::PointerMove(e) => {
+                if e.held != Some(Button::Left) && view.down.replace(false) {
+                    view.engine.borrow_mut().release_at(None, secs(crate::now()));
+                    pane.tick(tick);
+                }
                 if view.selecting.get() {
                     rt.enter(Some(pane), |w, fx| view.drag_select(e, w, fx));
                 }
@@ -797,7 +871,7 @@ fn glyph(pane: &mut Pane, g: &At, o: Point<Px>, fs: f32, color: Hsl, p: WordPose
     }
     let at = Point::new(o.x + Px(g.x), o.y + Px(g.y));
     let sigma = p.sigma.max(blur);
-    let still = WordPose { sigma, ..p }.is_rest();
+    let still = WordPose { sigma, ..p }.is_rest(pane.scale_factor());
     let blur = SpriteBlur { sigma: Point::new(Px(sigma), Px(sigma)), gain: 1.0, fade: None };
     let offset = Point::new(Px(p.dx), Px(p.dy));
     let glyph = Glyph { font: g.font, id: g.glyph, size: Px(fs), ink: None };

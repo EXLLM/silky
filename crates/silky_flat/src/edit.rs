@@ -14,6 +14,7 @@ use crate::strs::{grapheme_prefix, precut, sanitize_text};
 /// 一次最多写多少字节，没另外设的话
 pub const DEFAULT_INPUT_BYTES: usize = 16 * 1024;
 const UNDO_LIMIT: usize = 64;
+const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const UNDO_MERGE_WINDOW: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,7 +26,9 @@ enum EditKind {
 }
 
 struct UndoRecord {
-    text: String,
+    // 以原文替换当前区间。双端缓冲让连续退格和向前删除都能摊销常数时间追加。
+    range: Range<usize>,
+    text: VecDeque<u8>,
     cursor: usize,
     anchor: usize,
 }
@@ -43,13 +46,14 @@ pub struct Edit {
     pub desired_x: Option<f32>,
     pub preedit: Option<Range<usize>>,
     utf_cache: Cell<(usize, usize)>,
+    utf_total: Cell<Option<usize>>,
     pub text_version: u64,
     /// 普通输入的字节上限；编辑回复时 max_bytes 可临时改用消息上限
     default_max_bytes: usize,
     /// 只限制之后的编辑，不截断已经载入的文本
     max_bytes: usize,
     undo_stack: VecDeque<UndoRecord>,
-    redo_stack: Vec<UndoRecord>,
+    redo_stack: VecDeque<UndoRecord>,
     last_edit: Option<(EditKind, usize, Instant)>,
     composing: bool,
     /// 认得出是哪一个：引擎按它留显示状态、认焦点
@@ -113,17 +117,18 @@ impl Default for Edit {
 impl Edit {
     pub fn new() -> Self {
         Self {
-            text: String::with_capacity(512),
+            text: String::new(),
             cursor: 0,
             anchor: 0,
             desired_x: None,
             preedit: None,
             utf_cache: Cell::new((0, 0)),
+            utf_total: Cell::new(None),
             text_version: 0,
             default_max_bytes: DEFAULT_INPUT_BYTES,
             max_bytes: DEFAULT_INPUT_BYTES,
-            undo_stack: VecDeque::with_capacity(UNDO_LIMIT),
-            redo_stack: Vec::with_capacity(16),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             last_edit: None,
             composing: false,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -212,8 +217,12 @@ impl Edit {
         self.streamed
     }
 
-    fn tidy(&self, s: &str) -> String {
-        if self.lines { s.to_owned() } else { single_line(s) }
+    fn tidy<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.lines || (s.trim() == s && !s.chars().any(char::is_control)) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(single_line(s))
+        }
     }
 
     /// 发出去：取走内容（首尾空白去掉），不播放退场
@@ -262,68 +271,14 @@ impl Edit {
     }
 
     fn invalidate_text(&mut self, from: usize) {
+        self.utf_total.set(None);
         if self.utf_cache.get().0 > from {
             self.utf_cache.set((0, 0));
         }
         self.text_version = self.text_version.wrapping_add(1);
     }
 
-    #[inline]
-    fn snapshot(&self) -> UndoRecord {
-        UndoRecord {
-            text: self.text.clone(),
-            cursor: self.cursor,
-            anchor: self.anchor,
-        }
-    }
-
-    #[inline]
-    fn take_state(&mut self) -> UndoRecord {
-        UndoRecord {
-            text: std::mem::take(&mut self.text),
-            cursor: self.cursor,
-            anchor: self.anchor,
-        }
-    }
-
-    fn push_undo(&mut self, rec: UndoRecord) {
-        if self.undo_stack.back().is_some_and(|top| top.text == rec.text) {
-            return;
-        }
-        if self.undo_stack.len() >= UNDO_LIMIT {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(rec);
-    }
-
-    /// 先比对栈顶文本，相同则跳过；栈满时复用淘汰项的 String 缓冲（clone_from），
-    /// 消除高频编辑中的“释放旧快照 → 分配新快照”抖动
-    #[inline]
-    fn push_undo_current(&mut self) {
-        if self
-            .undo_stack
-            .back()
-            .is_some_and(|top| top.text == self.text)
-        {
-            return;
-        }
-        let rec = if self.undo_stack.len() >= UNDO_LIMIT {
-            match self.undo_stack.pop_front() {
-                Some(mut old) => {
-                    old.text.clone_from(&self.text);
-                    old.cursor = self.cursor;
-                    old.anchor = self.anchor;
-                    old
-                }
-                None => self.snapshot(),
-            }
-        } else {
-            self.snapshot()
-        };
-        self.undo_stack.push_back(rec);
-    }
-
-    fn record_undo(&mut self, kind: EditKind, start: usize, end: usize, now: Instant) {
+    fn record_undo(&mut self, kind: EditKind, start: usize, end: usize, inserted: usize, now: Instant) {
         self.redo_stack.clear();
         let recent =
             |k: EditKind, t: Instant| k == kind && now.duration_since(t) < UNDO_MERGE_WINDOW;
@@ -343,54 +298,80 @@ impl Edit {
                         .is_some_and(|(k, pos, t)| recent(k, t) && (pos == end || pos == start))
             }
         };
-        if !mergeable {
-            self.push_undo_current();
+        if mergeable && let Some(prev) = self.undo_stack.back_mut() {
+            // 新旧编辑范围的并集。IME 也可以把预编辑区扩展到原范围外。
+            let left = start.min(prev.range.start);
+            let right = end.max(prev.range.end);
+            for &byte in self.text.as_bytes()[left..prev.range.start].iter().rev() {
+                prev.text.push_front(byte);
+            }
+            prev.text.extend(&self.text.as_bytes()[prev.range.end..right]);
+            prev.range = left..right - (end - start) + inserted;
+        } else {
+            self.undo_stack.push_back(UndoRecord {
+                range: start..start + inserted,
+                text: self.text.as_bytes()[start..end].to_vec().into(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+            });
         }
+        Self::trim_history(&mut self.undo_stack);
+    }
+
+    // 始终允许撤销最近一次操作，即使它本身超过预算。
+    fn trim_history(stack: &mut VecDeque<UndoRecord>) {
+        let mut bytes = 0;
+        let keep = stack.iter().rev().take(UNDO_LIMIT).take_while(|r| {
+            bytes += r.text.capacity();
+            bytes <= HISTORY_BYTES
+        }).count().max(1);
+        stack.drain(..stack.len().saturating_sub(keep));
     }
 
     pub fn undo(&mut self) -> bool {
         if self.composing {
             return false;
         }
-        // 弹出与当前文本完全相同的快照（如 IME 删空后取消组合产生的相同状态），消除撤销空操作
-        while self
-            .undo_stack
-            .back()
-            .is_some_and(|top| top.text == self.text)
-        {
-            self.undo_stack.pop_back();
+        while let Some(mut prev) = self.undo_stack.pop_back() {
+            if self.text.as_bytes().get(prev.range.clone()) == Some(prev.text.make_contiguous()) {
+                continue;
+            }
+            let Some(inverse) = self.restore(prev) else { return false };
+            self.redo_stack.push_back(inverse);
+            Self::trim_history(&mut self.redo_stack);
+            return true;
         }
-        let Some(prev) = self.undo_stack.pop_back() else {
-            return false;
-        };
-        let cur = self.take_state();
-        self.redo_stack.push(cur);
-        self.restore(prev);
-        true
+        false
     }
 
     pub fn redo(&mut self) -> bool {
         if self.composing {
             return false;
         }
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
-        };
-        let cur = self.take_state();
-        self.push_undo(cur);
-        self.restore(next);
+        let Some(next) = self.redo_stack.pop_back() else { return false };
+        let Some(inverse) = self.restore(next) else { return false };
+        self.undo_stack.push_back(inverse);
+        Self::trim_history(&mut self.undo_stack);
         true
     }
 
-    fn restore(&mut self, r: UndoRecord) {
-        self.text = r.text;
+    fn restore(&mut self, mut r: UndoRecord) -> Option<UndoRecord> {
+        let start = r.range.start;
+        let inverse = UndoRecord {
+            range: start..start + r.text.len(),
+            text: self.text.get(r.range.clone())?.as_bytes().to_vec().into(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        };
+        self.text.replace_range(r.range, std::str::from_utf8(r.text.make_contiguous()).ok()?);
         self.cursor = r.cursor.min(self.text.len());
         self.anchor = r.anchor.min(self.text.len());
         self.preedit = None;
         self.composing = false;
         self.desired_x = None;
         self.last_edit = None;
-        self.invalidate_text(0);
+        self.invalidate_text(start);
+        Some(inverse)
     }
 
     fn prev_grapheme(&self, at: usize) -> usize {
@@ -539,6 +520,9 @@ impl Edit {
 
     pub fn utf16_at(&self, t8: usize) -> usize {
         let t8 = self.text.floor_char_boundary(t8);
+        if t8 == self.text.len() && let Some(total) = self.utf_total.get() {
+            return total;
+        }
         let (c8, c16) = self.utf_anchor();
         let b = self.text.as_bytes();
 
@@ -550,7 +534,11 @@ impl Edit {
             utf16_len(&b[..t8])
         };
 
-        self.utf_cache.set((t8, u16o));
+        if t8 == self.text.len() {
+            self.utf_total.set(Some(u16o));
+        } else {
+            self.utf_cache.set((t8, u16o));
+        }
         u16o
     }
 
@@ -589,10 +577,10 @@ impl Edit {
             return start..end;
         }
 
-        let single_non_whitespace_grapheme = if slice.is_ascii() {
-            slice.len() == 1 && !slice.as_bytes()[0].is_ascii_whitespace()
+        let single_grapheme = if slice.is_ascii() {
+            slice.len() == 1 && slice != "\n" && slice != "\r"
         } else {
-            !slice.chars().any(char::is_whitespace)
+            !slice.chars().any(|c| c == '\n' || c == '\r')
                 && slice.graphemes(true).nth(1).is_none()
         };
 
@@ -600,19 +588,21 @@ impl Edit {
             EditKind::Compose
         } else if slice.is_empty() {
             EditKind::Deleting
-        } else if start == end && single_non_whitespace_grapheme {
+        } else if start == end && single_grapheme && !slice.starts_with(char::is_whitespace) {
             EditKind::Typing
         } else {
             EditKind::Other
         };
 
         let now = Instant::now();
-        self.record_undo(kind, start, end, now);
+        self.record_undo(kind, start, end, slice.len(), now);
+        let total = self.utf_total.get().map(|n| n - utf16_len(&self.text.as_bytes()[start..end]) + utf16_len(slice.as_bytes()));
 
         self.text.replace_range(start..end, slice);
         let new_end = start + slice.len();
         self.last_edit = Some((kind, new_end, now));
         self.invalidate_text(start);
+        self.utf_total.set(total);
         start..new_end
     }
 
@@ -953,5 +943,51 @@ impl Edit {
         if self.text.capacity() > 4096 {
             self.text.shrink_to(1024);
         }
+    }
+}
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn merged_deletes_and_expanding_preedit_round_trip() {
+        let mut e = Edit::new();
+        e.reset_to("a中😀bc");
+        e.set_cursor(8, false);
+        e.backspace();
+        e.delete();
+        e.backspace();
+        assert_eq!(e.text, "ac");
+        assert!(e.undo());
+        assert_eq!((&*e.text, e.cursor), ("a中😀bc", 8));
+        assert!(e.redo());
+        assert_eq!(e.text, "ac");
+        e.splice_marked(1..1, "xy");
+        e.splice_marked(0..4, "测试");
+        e.unmark();
+        assert!(e.undo());
+        assert_eq!(e.text, "ac");
+        assert!(e.redo());
+        assert_eq!(e.text, "测试");
+    }
+
+    #[test]
+    fn sparse_edits_keep_only_deltas_and_preserve_utf16_offsets() {
+        let mut e = Edit::new();
+        assert_eq!(e.undo_stack.capacity() + e.redo_stack.capacity() + e.text.capacity(), 0);
+        e.set_max_bytes(300_000);
+        e.reset_to(&"中".repeat(80_000));
+        for _ in 0..UNDO_LIMIT {
+            e.set_cursor(3, false);
+            e.insert("😀");
+            assert_eq!(e.utf16_at(3), 1);
+            assert_eq!(e.utf16_at(e.text.len()), e.text.encode_utf16().count());
+        }
+        assert_eq!(e.undo_stack.iter().map(|r| r.text.capacity()).sum::<usize>(), 0);
+        for _ in 0..UNDO_LIMIT {
+            assert!(e.undo());
+        }
+        assert_eq!(e.utf16_at(e.text.len()), 80_000);
+        assert!(!e.undo());
     }
 }

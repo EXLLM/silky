@@ -26,6 +26,51 @@ const W: f32 = 400.0;
         assert_eq!(civil_from_days(20_000), (2024, 10, 4));
     }
 
+    #[test]
+    fn deletion_springs_ease_out_without_overshooting() {
+        let from = 100.0;
+        let motion = DeleteMotion::new(from, W, 0.0);
+        let slide_end = motion.slide.settle();
+        let reflow_end = motion.reflow.settle();
+        assert!(motion.slide.value(0.15) < from + (W - from) * 0.5);
+        assert!(motion.reflow.value(slide_end + 0.15) < 0.5);
+        assert!(reflow_end - slide_end > 0.30);
+        let mut last = (from, 0.0);
+        for i in 0..=120 {
+            let t = reflow_end * f64::from(i) / 120.0;
+            let pose = (motion.slide.value(t), motion.reflow.value(t));
+            assert!(pose.0 >= last.0 && pose.0 <= W);
+            assert!(pose.1 >= last.1 && pose.1 <= 1.0);
+            last = pose;
+        }
+        assert_eq!(motion.reflow.at(slide_end), (0.0, 0.0));
+        assert_eq!(motion.slide.at(slide_end), (W, 0.0));
+        assert_eq!(motion.reflow.at(reflow_end), (1.0, 0.0));
+    }
+
+    #[test]
+    fn overlapping_gaps_keep_positions_and_hit_testing_in_sync() {
+        let exit = |index, start| ExitingRow {
+            id: index as u64, index, title: Str::default(), sub: String::new(), warn: 0.0,
+            motion: DeleteMotion::new(100.0, W, start),
+        };
+        let first = exit(1, 0.0);
+        let start = first.motion.slide.settle();
+        let end = first.motion.reflow.settle();
+        let span = end - start;
+        let mut rows = [first, exit(3, span * 0.5)];
+        let at = start + span * 0.75;
+        let spacing = RowSpacing::new(&rows, at);
+        assert!(spacing.top(2) < 2.0 * spacing.pitch && spacing.top(2) > spacing.pitch);
+        assert_eq!(spacing.at(spacing.top(2) + ROW_H * 0.5, GRIP_INSET), Some(2));
+        assert_eq!(spacing.at(spacing.top(4) + ROW_H * 0.5, GRIP_INSET), Some(4));
+
+        let before = RowSpacing::new(&rows, end).top(4);
+        rows[1].index -= 1;
+        let after = RowSpacing::new(&rows[1..], end).top(3);
+        assert!((before - after).abs() < 0.001, "第一个空位收完时，第二个空位之后的记录继续沿原轨迹移动");
+    }
+
     /// id 从 1 起，越大的越靠前（第 0 行是 N）
     fn store(n: u64) -> Store {
         let msg = |text: String| StoredMsg { role: StoredRole::User, text: text.into(),
@@ -185,13 +230,46 @@ const W: f32 = 400.0;
         assert_eq!(Some(t.look(|p| p.rename.text.clone())), shown, "改名框填上那一行的标题");
         // 卡片在抽屉右缘之外、与那一行居中：左下角是“删除”，点了就放进回收站
         let (x, by) = delete_button(y);
+        let from = t.look(|p| p.swipe.borrow().offset(N - 2));
+        let row_top = |id| t.look(|p| {
+            let e = p.flat.engine().borrow();
+            let title = format!("第 {id} 个对话");
+            let row = e.rows().iter().enumerate().find(|(i, _)| e.text_of(*i) == title).expect("对话标题在列表里").1;
+            e.seen(row.id).expect("对话标题已经排版")[1]
+        });
+        let before = row_top(N - 3);
+        let above = row_top(N);
+        let content = t.look(|p| p.scroll.view().content());
         t.h.click(x, by);
         assert!(!t.has(N - 2), "记录里没有了那个对话");
         assert_eq!(t.saved(), N as usize - 1);
         assert_eq!(t.h.look(|w: &World| w.store.trashed().iter().map(|c| c.id).collect::<Vec<_>>()), vec![N - 2], "在回收站里");
-        // 点了就直接收回，不等动画
+        t.h.run_for(Duration::from_millis(80));
+        let wait = t.look(|p| {
+            let exiting = p.exiting.borrow();
+            let row = exiting.iter().find(|r| r.id == N - 2).expect("已删除的行还在往右滑");
+            assert_eq!(row.index, 2);
+            assert_eq!(visible_index(2, &exiting), 3, "下一行等退场结束后补位");
+            let frame = p.flat.engine().borrow().now;
+            assert!(row.motion.slide.value(frame) > from);
+            let start = row.motion.slide.settle();
+            let sample = start + (row.motion.reflow.settle() - start) * 0.4;
+            Duration::from_secs_f64(sample - frame)
+        });
+        assert!((row_top(N - 3) - before).abs() < 0.5, "右滑还在进行，下方的行在等空位");
+        t.h.run_for(wait);
+        let during = row_top(N - 3);
+        assert!(during < before - 1.0 && during > before - row_pitch() + 1.0, "下方的行正在上移");
+        assert!((row_top(N) - above).abs() < 0.5, "删除处上方的行保持原位");
+        let shrinking = t.look(|p| p.scroll.view().content());
+        assert!(shrinking < content && shrinking > content - row_pitch());
+        t.h.click(100.0, during + 8.0);
+        assert_eq!(t.chat_at(), Some(N - 3), "移动中的行仍能按屏幕位置点开");
         t.rest();
         assert!(t.look(|p| !p.cards_shown() && !p.asking()));
+        assert!(t.look(|p| p.exiting.borrow().is_empty()));
+        assert!((row_top(N - 3) - (before - row_pitch())).abs() < 0.5, "补齐一行的距离");
+        assert!((t.look(|p| p.scroll.view().content()) - (content - row_pitch())).abs() < 0.5);
         assert!(!t.h.frame_pending() || t.h.run_for(Duration::from_millis(400)) == 0, "静止时不要帧");
     }
 
@@ -261,7 +339,7 @@ const W: f32 = 400.0;
 
     /// 入场、退场途中：标题、按钮照抽屉条目的曲线（Drawer），行照 EntryMotion，差不超过一帧
     #[test]
-    fn everything_comes_in_on_the_same_curves_as_before() {
+    fn history_rows_start_after_configured_delay() {
         use crate::view::widgets::drawer::Drawer;
         let t = Test::open(N, 1.0);
         let frame = 0.0085;
@@ -270,7 +348,7 @@ const W: f32 = 400.0;
         let mut d = Drawer::new();
         d.set_open(true, 0.0);
         let row = |k: usize, t: f64| {
-            let delay = m.delay + m.stagger * (WAVE_BASE + k as f32);
+            let delay = m.delay + m.stagger * k as f32;
             let v = ease.eval((t as f32 - delay) / m.duration);
             (0.0, -26.0 * (1.0 - v), v)
         };

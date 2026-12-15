@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use bytemuck::Zeroable;
 use crate::flat::*;
 use crate::*;
 use smallvec::SmallVec;
@@ -12,10 +13,30 @@ use crate::paints::{self, Paints, WHITE};
 use crate::slots::Rested;
 use crate::style::*;
 use crate::text::{Face, Glyphs, Laid};
+use crate::ui::{STRIP_DRIVEN, STRIP_LINK, STRIP_PICK};
 
 use super::*;
 
+pub(super) fn solid_linked_bar(r: &Row) -> bool {
+    !TOUCH && r.is(flag::BAR) && r.flags & (flag::DRAW | flag::MARK) == 0 && r.extra & (STRIP_LINK | STRIP_DRIVEN | STRIP_PICK) == STRIP_LINK
+}
+
 impl<A: 'static> Engine<A> {
+    pub(super) fn shadow_count(&self, r: &Row) -> usize {
+        if solid_linked_bar(r) { self.linked_shadows } else { r.style().paint.shadows.len() }
+    }
+
+    /// 亮条的投影参数用逻辑像素存，交接途中改缩放时也沿用同一进度。
+    pub(super) fn bar_shadow(&self, r: &Row, turn: Option<&BarShadowTurn>, index: usize) -> Option<FlatPaint> {
+        let shadow = r.style().paint.shadows.get(index).map(|s| {
+            paints::shadow_entry(s, 0.0, paints::color(&self.mem.palette, s.ink), 1.0)
+        });
+        match turn {
+            Some(turn) => turn.paint(index, shadow, self.now),
+            None => shadow,
+        }
+    }
+
     /// 一个节点此刻看上去的外观
     /// 此刻自己的样子：换外观的过渡走到哪，不含悬停、按下
     pub(super) fn base_look(&self, r: &Row, at: u32) -> Look {
@@ -54,8 +75,11 @@ impl<A: 'static> Engine<A> {
         let p = &r.style().paint;
         let mut layer = self.layer.borrow_mut();
         let mut changed = layer.set_paint(base, paints::box_entry(p, &look, self.scale));
-        for (k, s) in p.shadows.iter().enumerate().take(n as usize - 2) {
-            changed |= layer.set_paint(base + 1 + k as u32, paints::shadow_entry(s, p.radius, paints::color(&self.mem.palette, s.ink), self.scale));
+        for k in 0..n as usize - 2 {
+            let shadow = p.shadows.get(k).map_or_else(FlatPaint::zeroed, |s| {
+                paints::shadow_entry(s, p.radius, paints::color(&self.mem.palette, s.ink), self.scale)
+            });
+            changed |= layer.set_paint(base + 1 + k as u32, shadow);
         }
         let ink = self.sweep_entry(&r, at).unwrap_or_else(|| paints::ink_entry(look.ink));
         changed |= layer.set_paint(base + n - 1, ink);
@@ -105,14 +129,15 @@ impl<A: 'static> Engine<A> {
         let table = &mut *layer;
         // 会过渡的用自己的几条
         let own = owns(st) || r.is(flag::BAR);
-        let n = p.shadows.len() as u32 + 2;
+        let shadows = self.shadow_count(&r);
+        let n = shadows as u32 + 2;
         if own && self.s.own[at].1 != n || !own && self.s.own[at].1 > 0 {
             self.paints.release(self.s.own[at]);
             self.s.own[at] = if own { (self.paints.own(&mut table.paints, n), n) } else { (0, 0) };
         }
         let base = self.s.own[at].0;
-        for (k, s) in p.shadows.iter().enumerate() {
-            let id = if own { base + 1 + k as u32 } else { self.paints.of_shadow(table, &self.mem.palette, s, p.radius, self.scale) };
+        for k in 0..shadows {
+            let id = if own { base + 1 + k as u32 } else { self.paints.of_shadow(table, &self.mem.palette, &p.shadows[k], p.radius, self.scale) };
             out.push(FlatInst::cover(node, flat_kind::SHADOW, id));
         }
         let lined = p.border.iter().any(|w| *w > 0.0) && p.stroke != Ink::NONE;
@@ -132,7 +157,7 @@ impl<A: 'static> Engine<A> {
             let id = if own { base + n - 1 } else { self.paints.of_ink(table, &self.mem.palette, r.ink()) };
             out.push(FlatInst::cover(node, flat_kind::PATH, id));
         }
-        if r.worded() && !r.is(flag::DRAW) {
+        if r.worded() && !r.is(flag::DRAW) && !self.s.text_clipped[at] {
             let w = self.s.out[at].width;
             let sh = shaped_of(&mut self.s.shaped[at], &r, i as u32, &self.cur, &mut self.te);
             // 正在换的字：框途中比新字窄，按新字自己的宽度排
@@ -193,12 +218,8 @@ impl<A: 'static> Engine<A> {
             let ink = (k.style & 0xffff) as u16;
             let color = k.kind() == flat_kind::COLOR && ink == 0;
             let id = match run.fades.get(n).copied().filter(|f| *f < u8::MAX) {
-                // 换了折法、换行的字正淡入淡出（见 Laid::glide_from）：同一种颜色按这一份的不透明度另取一种
-                Some(f) => {
-                    let c = if color { Hsl { l: 1.0, ..Hsl::BLACK } } else { self.mem.color(Ink(ink)) };
-                    let faded = self.mem.ink(Hsl { a: c.a * f32::from(f) / f32::from(u8::MAX), ..c });
-                    self.paints.of_ink(&mut layer, &self.mem.palette, faded)
-                }
+                // 换了折法、换行的字正淡入淡出（见 Laid::glide_from）：按量化后的不透明度复用或分配临时表项，不污染调色板
+                Some(f) => self.paints.of_faded(&mut layer, &self.mem.palette, Ink(if color { 0 } else { ink }), f),
                 None if color => WHITE,
                 None => self.paints.of_ink(&mut layer, &self.mem.palette, Ink(ink)),
             };
@@ -241,7 +262,7 @@ impl<A: 'static> Engine<A> {
             let plain = text.plain() && blur <= 0.05;
             let moves = text.moves();
             let edges = (b.top(), b.bottom());
-            let (edge, gone) = if m.rest.is_some() && moves.is_some() && m.moves == moves && m.edges == edges {
+            let (edge, gone) = if m.rest.is_some() && m.moves == moves && m.edges == edges {
                 (false, false)
             } else {
                 text.out_of_sight(b)
@@ -346,18 +367,44 @@ impl<A: 'static> Engine<A> {
         self.s.prose[self.slot[i] as usize].as_ref().is_none_or(|m| m.rest.is_none())
     }
 
+    /// 整页滚动时，只为裁切区附近的标签准备位图。保留行的排版，
+    /// 滚到视口附近便当帧补上字；面板整体滑入时裁切区和文字一起移动。
+    pub(crate) fn paint_visible_text(&mut self, g: &mut dyn Glyphs) {
+        self.position_nodes();
+        {
+            let layer = self.layer.borrow();
+            for &label in &self.labels {
+                let i = label as usize;
+                let row = &self.cur.rows[i];
+                let at = self.slot[i] as usize;
+                let node = &layer.nodes[at];
+                let pad = (24.0 + row.ty().map_or(0.0, |ty| ty.size)) * self.scale;
+                let top = node.rect[1] + layer.shift(node)[1];
+                let clipped = node.clip > 0.0 && !self.cur.is_swept(i as u32) && {
+                    let cut = layer.resolved_clip(node.clip as usize).rect;
+                    top - pad >= cut[3] || top + node.rect[3] + pad <= cut[1]
+                };
+                if std::mem::replace(&mut self.s.text_clipped[at], clipped) != clipped {
+                    self.s.stale[at] = true;
+                    self.any_p = true;
+                }
+            }
+        }
+        self.paint(g);
+        self.finish_nodes();
+    }
+
     /// 把变了的图元发出来
     pub fn paint(&mut self, g: &mut dyn Glyphs) {
         // 贴图集清空过：字全部重发
         if g.generation() != self.generation {
             self.generation = g.generation();
-            for i in 0..self.cur.rows.len() {
+            for k in 0..self.worded_rows.len() {
+                let i = self.worded_rows[k] as usize;
                 let at = self.slot[i] as usize;
-                if self.cur.rows[i].worded() {
-                    self.s.run[at] = None;
-                    self.s.stale[at] = true;
-                    self.any_p = true;
-                }
+                self.s.run[at] = None;
+                self.s.stale[at] = true;
+                self.any_p = true;
             }
         }
         if !self.any_p && !self.relist {
@@ -373,7 +420,7 @@ impl<A: 'static> Engine<A> {
         if !self.relist {
             // 行没增删：变了的各自重发，个数没变就地换掉，个数变了的从那里起挪尾巴
             let mut patches: SmallVec<[(u32, u32, u32); 16]> = SmallVec::new();
-            let mut same = true;
+            let mut resized = 0;
             for i in 0..n {
                 let at = self.slot[i] as usize;
                 if !self.s.stale[at] {
@@ -382,13 +429,18 @@ impl<A: 'static> Engine<A> {
                 let from = fresh.len() as u32;
                 self.emit(i, g, &mut fresh);
                 let len = fresh.len() as u32 - from;
-                same &= len == self.s.span[at].1;
+                resized += usize::from(len != self.s.span[at].1);
                 patches.push((i as u32, from, len));
             }
             let mut layer = layer.borrow_mut();
+            let same = resized == 0;
             if !same {
                 layer.redo();
             }
+            // 多段变长时把结果接到临时缓冲的补丁之后，旧段和新段各读一遍。
+            let merge = resized > 1;
+            let prefix = fresh.len();
+            let mut cursor = 0;
             let mut by = 0i64;
             let mut done = 0usize;
             for &(i, from, len) in &patches {
@@ -400,9 +452,18 @@ impl<A: 'static> Engine<A> {
                     }
                 }
                 let sp = &mut self.s.span[self.slot[i as usize] as usize];
+                let old = sp.0 as usize;
                 sp.0 = (i64::from(sp.0) + by) as u32;
                 let (a, was) = *sp;
                 sp.1 = len;
+                if merge {
+                    fresh.extend_from_slice(&layer.insts[cursor..old]);
+                    fresh.extend_from_within(from as usize..(from + len) as usize);
+                    cursor = old + was as usize;
+                    by += i64::from(len) - i64::from(was);
+                    done = i as usize + 1;
+                    continue;
+                }
                 let new = &fresh[from as usize..(from + len) as usize];
                 if was == len {
                     layer.insts[a as usize..(a + was) as usize].copy_from_slice(new);
@@ -414,7 +475,12 @@ impl<A: 'static> Engine<A> {
                 }
                 done = i as usize + 1;
             }
-            if by != 0 || !same {
+            if merge {
+                fresh.extend_from_slice(&layer.insts[cursor..]);
+                fresh.drain(..prefix);
+                std::mem::swap(&mut fresh, &mut layer.insts);
+            }
+            if !same {
                 for at in self.slot[done..n].iter().chain(self.ghosts.iter().flat_map(|g| &g.slots)) {
                     let sp = &mut self.s.span[*at as usize];
                     sp.0 = (i64::from(sp.0) + by) as u32;
@@ -479,6 +545,14 @@ impl<A: 'static> Engine<A> {
         let layer = self.layer.clone();
         let mut layer = layer.borrow_mut();
         layer.paths.clear();
+        // 连续缩放可能产生大量只用一次的精确尺寸，保留本帧正在使用的路径。
+        if self.icon_cache.len() > 1024.max(self.icons.len() * 2) {
+            let active: crate::FastMap<_, _> = self.icons.iter().map(|&j| {
+                let width = self.s.rel[self.slot[j as usize] as usize].width;
+                ((self.cur.rows[j as usize].extra as u32, width.to_bits()), ())
+            }).collect();
+            self.icon_cache.retain(|k, _| active.contains_key(&(k.0, k.1)));
+        }
         for k in 0..self.icons.len() {
             let i = self.icons[k] as usize;
             let at = self.slot[i] as usize;
@@ -490,28 +564,45 @@ impl<A: 'static> Engine<A> {
             let o = self.s.out[at];
             // 图标按写的大小画，不按取整到像素的框
             let side = self.s.rel[at].width;
-            let key = (self.cur.rows[i].extra as u32, side.to_bits());
+            let icon_id = self.cur.rows[i].extra as u32;
+            let side_bits = side.to_bits();
             let make = self.icon_of;
-            let (path, hash) = self.icon_cache.entry(key).or_insert_with(|| {
-                let p = make(key.0, side);
-                let h = edges_hash(p.edges());
-                (p, h)
-            });
-            let mut hash = *hash;
-            let turned;
             let l = self.s.live[at].as_ref();
-            let turns = match (l.and_then(|l| l.spin), l.and_then(|l| l.tilt)) {
-                (Some(s), _) => s.turns.fract(),
-                (_, Some(t)) => t.value(self.now),
-                _ => self.cur.rows[i].num[3],
+            let (turns, dynamic) = match (l.and_then(|l| l.spin), l.and_then(|l| l.tilt)) {
+                (Some(s), _) => (s.turns.fract(), true),
+                (_, Some(t)) => (t.value(self.now), true),
+                _ => (self.cur.rows[i].num[3], false),
             };
-            let path = if turns == 0.0 {
-                &*path
+            let turned;
+            let (path, hash) = if turns == 0.0 || dynamic {
+                let (path, hash) = self.icon_cache.entry((icon_id, side_bits, 0)).or_insert_with(|| {
+                    let p = make(icon_id, side);
+                    let h = p.hash;
+                    (p, h)
+                });
+                if turns == 0.0 {
+                    (&*path, *hash)
+                } else {
+                    let c = Px(side * 0.5);
+                    turned = path.rotated(Point::new(c, c), (turns * std::f32::consts::TAU).sin_cos());
+                    let h = turned.hash;
+                    (&turned, h)
+                }
             } else {
-                let c = Px(side * 0.5);
-                turned = path.rotated(Point::new(c, c), (turns * std::f32::consts::TAU).sin_cos());
-                hash = edges_hash(turned.edges());
-                &turned
+                let key = (icon_id, side_bits, turns.to_bits());
+                if !self.icon_cache.contains_key(&key) {
+                    let base = self.icon_cache.entry((icon_id, side_bits, 0)).or_insert_with(|| {
+                        let p = make(icon_id, side);
+                        let h = p.hash;
+                        (p, h)
+                    });
+                    let c = Px(side * 0.5);
+                    let rot = base.0.rotated(Point::new(c, c), (turns * std::f32::consts::TAU).sin_cos());
+                    let h = rot.hash;
+                    self.icon_cache.insert(key, (rot, h));
+                }
+                let (p, h) = &self.icon_cache[&key];
+                (p, *h)
             };
             let b = path.bounds().offset(Point::new(Px(o.x), Px(o.y))).scale(s);
             let (x0, y0) = (b.x.floor() - 1.0, b.y.floor() - 1.0);

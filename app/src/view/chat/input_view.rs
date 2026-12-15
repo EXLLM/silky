@@ -24,7 +24,7 @@ use crate::i18n::{tr, trf};
 use crate::motion::spring::{Damping, Spring};
 use crate::text::flash::CopyFlash;
 use crate::theme::{caret_color, current_theme, glow_color, look, Theme};
-use crate::util::{alpha_linear, mix};
+use crate::util::{alpha_linear, mix, smootherstep};
 use crate::view::debug::render_stats;
 use crate::view::widgets::ink::{ACCENT, TEXT};
 use crate::view::widgets::kit::{star, PLAIN};
@@ -94,6 +94,8 @@ const DROP_GLOW: f32 = 0.6;
 const GLASS_SHADOW_YIELD: f32 = 0.85;
 /// 玻璃输入框辉光的浓度倍数
 const GLASS_GLOW_BOOST: f32 = 1.8;
+/// 辉光从淡雾开始显现，贴边时也保留一部分模糊半径
+const GLOW_BLUR_FLOOR: f32 = 0.3;
 
 pub(in crate::view) fn input_rise_config() -> CharRiseConfig {
     crate::theme::typing_rise(CharRiseConfig {
@@ -667,7 +669,9 @@ fn view(
     let theme = current_theme().on_backdrop(if on_sky { 1.0 } else { vn.cover });
     {
         let mut lit = v.lit.borrow_mut();
-        let goal = f32::from(u8::from(ui.editing(&v.input)));
+        let page = look();
+        let always = page.input_glow && page.input_glow_always;
+        let goal = f32::from(u8::from(ui.editing(&v.input) || always));
         match v.covered {
             // 抽屉开合时焦点跟着换手，输入框整个随抽屉淡出、淡入（显卡上的层按时间求值）：辉光不再自己淡，停在原处跟着一起淡，
             // 不然它为了这一下逐帧重画这一块。完全看不见了才落到目标上
@@ -1080,8 +1084,8 @@ fn frame(v: &InputView, vn: &mut VnBox, theme: &Theme, on_sky: bool, now: f64, a
         ui.draw(&COVER, 0, move |d, w| {
             // 设置按钮悬在输入框上：辉光在聚焦的基础上再亮一截，表示松手就收下
             let glow = lit.borrow_mut().at(w);
-            // 辉光亮起时玻璃的投影让位：灰色的投影与辉光画在同一圈，蓝色叠上去只显得脏，整圈看上去还是灰的
-            let on = if page.input_glow { glow.min(1.0) } else { 0.0 };
+            // 玻璃投影在辉光亮起时逐渐退淡，两端平缓衔接，掠过全亮的位置也不会折一下
+            let on = if page.input_glow { smootherstep(glow) } else { 0.0 };
             let b = d.bounds;
             if blur > 0.0 {
                 paint_blob(w, b, alpha_linear(theme.input_bd, 0.6 * blur), Px(RADIUS));
@@ -1110,16 +1114,17 @@ fn frame(v: &InputView, vn: &mut VnBox, theme: &Theme, on_sky: bool, now: f64, a
                 let lit = v.lit.clone();
                 ui.draw(&COVER, 2, move |d, w| {
                     let glow = lit.borrow_mut().at(w);
-                    if glow <= 0.01 {
+                    if glow <= 0.0 {
                         return;
                     }
                     let size = glow * page.glow_size;
+                    let soft = page.glow_size * (GLOW_BLUR_FLOOR + (1.0 - GLOW_BLUR_FLOOR) * glow);
                     let halo = Shade {
                         // 玻璃是透明的，边缘还有折射的亮边，同样的浓度比实色底上弱：加浓一些
                         color: glow_color(&theme, if glass.is_some() { glow * GLASS_GLOW_BOOST } else { glow }),
                         dx: Px(0.0),
                         dy: Px(0.0),
-                        blur: Px(12.0 * size),
+                        blur: Px(12.0 * soft),
                         spread: Px(size),
                     };
                     w.draw_shades_outside(d.bounds, Radii::all(Px(RADIUS)), &[halo]);

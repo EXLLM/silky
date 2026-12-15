@@ -67,6 +67,11 @@ impl GpuContext {
                 eprintln!("[gpu] {e}");
             }
         }));
+        device.set_device_lost_callback(|reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                log::error!("显卡设备丢失 {reason:?} {message}");
+            }
+        });
         let info = adapter.get_info();
         log::info!("显卡：{} ({:?})", info.name, info.backend);
         let scratch_format = BlurRenderer::scratch_format(&adapter);

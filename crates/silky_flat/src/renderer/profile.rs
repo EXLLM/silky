@@ -6,6 +6,7 @@
 //! - cpu µs：各阶段平均每帧的 CPU 时间（见 Phase）；gpu µs：显卡上各段的平均时间（见 GPU_SEGMENTS）；
 //! - inst / glyph / flat / blur / custom / batch：场景里的实例数（其中字形多少）、平表图元数、模糊精灵数、自定义绘制数、绘制批次数；
 //! - up：这一帧传给显卡的实例字节数；painted：重画了窗口的百分之几（见 damage.rs）；
+//! - paths：本次统计内路径图集查询次数、新画块数（按行 / 直接积分 / 分块）和准备命令的 CPU 总时间，属于 upload；
 //! - pace：连续出帧（动画、拖动）时相邻两帧开始的间隔：赶上了几次刷新、掉了几次（间隔超过刷新周期的 1.5 倍）、最长的间隔，
 //!   以及刷新周期。卡顿看这一项：miss 不是 0 时再看是 tree、draw 还是 gpu 超了周期；
 //! - text：文字系统的冷路径，这一秒里栅格化了几个字形、整形了几段（及其 CPU 时间）。界面只在第一次见到某个字形 / 某段文字时
@@ -128,6 +129,7 @@ struct Totals {
     gpu: Vec<f32>,
     scene: SceneStats,
     scene_frames: u32,
+    paths: (u64, u64, u64, u64, Duration),
     phases: [Duration; PHASES.len()],
     gpu_segments: [f32; GPU_SEGMENTS.len()],
     gpu_frames: u32,
@@ -148,6 +150,7 @@ static TOTALS: Mutex<Totals> = Mutex::new(Totals {
     gpu: Vec::new(),
     scene: SceneStats { instances: 0, glyphs: 0, flat: 0, blurred: 0, customs: 0, batches: 0, upload_bytes: 0, painted: 0.0 },
     scene_frames: 0,
+    paths: (0, 0, 0, 0, Duration::ZERO),
     phases: [Duration::ZERO; PHASES.len()],
     gpu_segments: [0.0; GPU_SEGMENTS.len()],
     gpu_frames: 0,
@@ -200,6 +203,16 @@ pub(crate) fn work(kind: Work, since: Option<Instant>) {
         w.0 += 1;
         w.1 += d;
     }
+}
+
+pub(crate) fn paths(queries: u64, rows: usize, direct: usize, bins: usize, elapsed: Duration) {
+    let mut t = totals();
+    let p = &mut t.paths;
+    p.0 += queries;
+    p.1 += rows as u64;
+    p.2 += direct as u64;
+    p.3 += bins as u64;
+    p.4 += elapsed;
 }
 
 /// 冷路径计时的起点：没开统计时为 None
@@ -290,8 +303,10 @@ fn report(t: &mut Totals) -> String {
     let spans: Vec<String> = spans.iter().take(TOP_SPANS).map(|(name, ms)| format!("{name} {:.0}", ms * 1e3 / gpu_n)).collect();
     let text: Vec<String> = WORKS.iter().zip(std::mem::take(&mut t.work)).map(|(name, (n, d))| format!("{name} {n}/{:.0}µs", d.as_secs_f32() * 1e6)).collect();
     let (paced, missed, worst, period) = std::mem::take(&mut t.pace);
-    let Totals { frames, replays, tree, draw, gpu, .. } = &mut *t;
+    let Totals { frames, replays, tree, draw, gpu, paths, .. } = &mut *t;
     let mut out = format!("[frame/s]   cpu µs: {} · gpu µs: {} · text: {}\n", cpu.join(" "), gpu_parts.join(" "), text.join(" "));
+    let (queries, rows, direct, bins, elapsed) = std::mem::take(paths);
+    out.push_str(&format!("[paths] queries {queries} rows {rows} direct {direct} bins {bins} cpu_us {}\n", elapsed.as_micros()));
     if paced > 0 {
         out.push_str(&format!("[frame/s]   pace: {paced} chained · miss {missed} · worst gap {worst:.1}ms · refresh {period:.2}ms\n"));
     }

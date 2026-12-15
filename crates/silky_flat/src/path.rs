@@ -5,7 +5,7 @@
 //! （renderer/path.wgsl）：抗锯齿是方格滤波的真值，不是多重采样的几档台阶。
 //!
 //! 全部自己算，不经过三角化：
-//! - 曲线按 Wang 公式均匀拆成折线（偏离不超过 CURVE_TOLERANCE），SVG 的弧先换成每段不超过 90° 的三次曲线；
+//! - 三次曲线按二阶差分上界分段，SVG 弧保留椭圆的解析参数，按弦高拆分；
 //! - 描边：每条折线两侧各偏移半个线宽，拐角外侧补圆弧（或斜接、斜切），内侧取两条偏移线的交点（交点不在两段上时绕回拐点），
 //!   两头补线头。这样得到的轮廓按非零规则正好等于“每段一个矩形 + 外侧的扇形 + 线头”的并集；
 //! - 圆头、圆角的多边形按面积相等放顶点（顶点略在圆外），不像顶点放在圆上那样每个像素都偏小；
@@ -22,6 +22,17 @@ use crate::geometry::*;
 const CURVE_TOLERANCE: f64 = 0.005;
 
 type P = [f64; 2];
+
+mod curves;
+mod space;
+mod retained;
+mod measure;
+pub use space::{PathSpace, PathTransform};
+pub use retained::{PathGeometry, PathQuality, PlacedPath};
+pub use measure::{PathMeasure, PathSample};
+
+#[cfg(test)]
+mod geometry_tests;
 
 /// 线头的样式
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -93,6 +104,7 @@ pub struct Path {
     /// 有向线段 (x0, y0, x1, y1)，逻辑像素。往下走的边右边是里面，往上走的左边是里面
     pub(crate) edges: Arc<[[f32; 4]]>,
     pub(crate) bounds: Rect<Px>,
+    pub(crate) hash: u64,
 }
 
 impl Path {
@@ -118,7 +130,7 @@ impl Path {
             [x0, y0, x1, y1]
         }).collect();
         let bounds = edge_bounds(&edges);
-        Self { edges, bounds }
+        Self { hash: crate::flat::edges_hash(&edges), edges, bounds }
     }
 }
 
@@ -126,6 +138,7 @@ impl Path {
 enum Seg {
     Line(P),
     Cubic(P, P, P),
+    Ellipse(curves::Ellipse),
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +149,7 @@ struct Contour {
 }
 
 /// 先描轮廓，最后 fill 或 stroke 成 Path
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Sketch {
     contours: Vec<Contour>,
     /// 当前的子路径还开着（move_to 之后、close 之前）
@@ -182,7 +195,7 @@ impl Sketch {
         self.seg(Seg::Cubic(pp(ctrl_a), pp(ctrl_b), to), to);
     }
 
-    /// SVG 的椭圆弧（端点参数化，tilt 是椭圆转过的度数），换成每段不超过 90° 的三次曲线
+    /// SVG 的椭圆弧（端点参数化，tilt 是椭圆转过的度数），直接保留中心与两条半轴
     pub fn arc_to(&mut self, radii: Point<Px>, tilt: f32, large_arc: bool, sweep: bool, to: Point<Px>) {
         let (p1, p2) = (self.pos, pp(to));
         if p1 == p2 {
@@ -213,17 +226,10 @@ impl Sketch {
         if !sweep && dt > 0.0 {
             dt -= tau;
         }
-        let n = (dt.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
-        let step = dt / n as f64;
-        let kk = 4.0 / 3.0 * (step / 4.0).tan();
-        let map = |u: f64, v: f64| [cx + rx * u * cos - ry * v * sin, cy + rx * u * sin + ry * v * cos];
-        for i in 0..n {
-            let (a, b) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
-            let (sa, ca) = a.sin_cos();
-            let (sb, cb) = b.sin_cos();
-            let end = if i + 1 == n { p2 } else { map(cb, sb) };
-            self.seg(Seg::Cubic(map(ca - kk * sa, sa + kk * ca), map(cb + kk * sb, sb - kk * cb), end), end);
-        }
+        self.seg(Seg::Ellipse(curves::Ellipse {
+            center: [cx, cy], u: [rx * cos, rx * sin], v: [-ry * sin, ry * cos],
+            start: t1, sweep: dt, end: p2,
+        }), p2);
     }
 
     pub fn close(&mut self) {
@@ -238,30 +244,12 @@ impl Sketch {
 
     /// 涂满轮廓围住的区域（按 rule 算里外）
     pub fn fill(self, rule: FillRule) -> anyhow::Result<Path> {
-        let polys: Vec<Vec<P>> = self.lines()?.into_iter().map(|(p, _)| p).filter(|p| p.len() >= 3).collect();
-        Ok(Path::from_edges(union_edges(&polys, rule).into()))
+        retained::direct(&self, retained::Paint::Fill(rule))
     }
 
     /// 沿轮廓描一条线
     pub fn stroke(self, opts: &StrokeOptions) -> anyhow::Result<Path> {
-        let mut polys = Vec::new();
-        for (pts, closed) in &self.lines()? {
-            stroke(pts, *closed, opts, &mut polys);
-        }
-        Ok(Path::from_edges(union_edges(&polys, FillRule::NonZero).into()))
-    }
-
-    fn lines(&self) -> anyhow::Result<Vec<(Vec<P>, bool)>> {
-        let finite = |p: &P| p[0].is_finite() && p[1].is_finite();
-        let mut lines: Vec<(Vec<P>, bool)> = Vec::with_capacity(self.contours.len());
-        for c in &self.contours {
-            let pts = flatten(c);
-            if !pts.iter().all(finite) {
-                anyhow::bail!("路径里有非有限的坐标");
-            }
-            lines.push((pts, c.closed));
-        }
-        Ok(lines)
+        retained::direct(&self, retained::Paint::Stroke(*opts))
     }
 }
 
@@ -320,7 +308,7 @@ impl Grid {
 impl Path {
     fn from_edges(edges: Arc<[[f32; 4]]>) -> Self {
         let bounds = edge_bounds(&edges);
-        Path { edges, bounds }
+        Path { hash: crate::flat::edges_hash(&edges), edges, bounds }
     }
 
     /// 距离场 f(x, y) 的零等值线围出的区域（f < 0 是里面，逻辑像素）：在 area 里按 cell 见方的格子取样，
@@ -398,41 +386,6 @@ fn edge_bounds(edges: &[[f32; 4]]) -> Rect<Px> {
     Rect::spanning(Point::new(Px(lo[0]), Px(lo[1])), Point::new(Px(hi[0]), Px(hi[1])))
 }
 
-/// 一个子路径拆成折线（去掉重合的相邻点）。Wang 公式：n 段均匀分，偏离不超过 d(d−1)/8 · max|Δ²P| / n²
-fn flatten(c: &Contour) -> Vec<P> {
-    let mut out = vec![c.start];
-    let mut cur = c.start;
-    let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-    let dd = |a: P, b: P, c: P| ((a[0] - 2.0 * b[0] + c[0]).powi(2) + (a[1] - 2.0 * b[1] + c[1]).powi(2)).sqrt();
-    let count = |k: f64, m: f64| ((k * m / CURVE_TOLERANCE).sqrt().ceil() as usize).clamp(1, 4096);
-    let push = |out: &mut Vec<P>, p: P| {
-        if out.last().is_none_or(|q| (q[0] - p[0]).abs() + (q[1] - p[1]).abs() > 1e-9) {
-            out.push(p);
-        }
-    };
-    for s in &c.segs {
-        match *s {
-            Seg::Line(p) => {
-                push(&mut out, p);
-                cur = p;
-            }
-            Seg::Cubic(c1, c2, p) => {
-                let n = count(0.75, dd(cur, c1, c2).max(dd(c1, c2, p)));
-                for i in 1..=n {
-                    let t = i as f64 / n as f64;
-                    let (a, b, c) = (lerp(cur, c1, t), lerp(c1, c2, t), lerp(c2, p, t));
-                    push(&mut out, lerp(lerp(a, b, t), lerp(b, c, t), t));
-                }
-                cur = p;
-            }
-        }
-    }
-    if c.closed && out.len() > 1 && out.first() == out.last() {
-        out.pop();
-    }
-    out
-}
-
 fn sub(a: P, b: P) -> P {
     [a[0] - b[0], a[1] - b[1]]
 }
@@ -451,8 +404,8 @@ fn dot(a: P, b: P) -> f64 {
 
 /// 绕 c 从方向 a 转到方向 b（单位向量，转过 sweep 弧度，正为 a→b 的旋转方向）的一段圆弧，半径 r，不含两端。
 /// 中间的顶点放在略大于 r 的半径上，使折线与两条半径围出的面积正好等于扇形面积
-fn arc(out: &mut Vec<P>, c: P, a: P, sweep: f64, r: f64) {
-    let max_step = 2.0 * (1.0 - CURVE_TOLERANCE / r).clamp(-1.0, 1.0).acos();
+fn arc(out: &mut Vec<P>, c: P, a: P, sweep: f64, r: f64, tol: f64) {
+    let max_step = 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos();
     let k = (sweep.abs() / max_step.max(1e-3)).ceil().max(1.0) as usize;
     if k < 2 {
         return;
@@ -470,7 +423,7 @@ fn arc(out: &mut Vec<P>, c: P, a: P, sweep: f64, r: f64) {
 }
 
 /// 一条折线描边后的轮廓（一个或几个闭合多边形，按非零规则并起来就是描边的区域）
-fn stroke(pts: &[P], closed: bool, o: &StrokeOptions, out: &mut Vec<Vec<P>>) {
+fn stroke(pts: &[P], closed: bool, o: &StrokeOptions, out: &mut Vec<Vec<P>>, tol: f64) {
     let r = f64::from(o.line_width) * 0.5;
     if r <= 0.0 || pts.is_empty() {
         return;
@@ -482,9 +435,9 @@ fn stroke(pts: &[P], closed: bool, o: &StrokeOptions, out: &mut Vec<Vec<P>>) {
         match cap {
             LineCap::Round => {
                 let mut poly = vec![[p[0] + r, p[1]]];
-                arc(&mut poly, p, [1.0, 0.0], std::f64::consts::PI, r);
+                arc(&mut poly, p, [1.0, 0.0], std::f64::consts::PI, r, tol);
                 poly.push([p[0] - r, p[1]]);
-                arc(&mut poly, p, [-1.0, 0.0], std::f64::consts::PI, r);
+                arc(&mut poly, p, [-1.0, 0.0], std::f64::consts::PI, r, tol);
                 out.push(poly);
             }
             LineCap::Square => out.push(vec![[p[0] - r, p[1] - r], [p[0] + r, p[1] - r], [p[0] + r, p[1] + r], [p[0] - r, p[1] + r]]),
@@ -540,7 +493,7 @@ fn stroke(pts: &[P], closed: bool, o: &StrokeOptions, out: &mut Vec<Vec<P>>) {
             LineJoin::Round => {
                 let sweep = sin.atan2(cos);
                 let sweep = if sin.abs() < 1e-12 { std::f64::consts::PI * -side } else { sweep };
-                arc(line, p, [n0[0] * side, n0[1] * side], sweep, r);
+                arc(line, p, [n0[0] * side, n0[1] * side], sweep, r, tol);
             }
             LineJoin::Miter | LineJoin::MiterClip => {
                 let half = ((1.0 + cos) * 0.5).max(0.0).sqrt();
@@ -572,7 +525,7 @@ fn stroke(pts: &[P], closed: bool, o: &StrokeOptions, out: &mut Vec<Vec<P>>) {
         match kind {
             LineCap::Butt => {}
             LineCap::Square => line.extend([add(add(p, nrm, r), d, r), add(add(p, nrm, -r), d, r)]),
-            LineCap::Round => arc(line, p, nrm, -std::f64::consts::PI, r),
+            LineCap::Round => arc(line, p, nrm, -std::f64::consts::PI, r, tol),
         }
     };
     if closed {
@@ -632,10 +585,12 @@ struct Strand {
 fn union_edges(polys: &[Vec<P>], rule: FillRule) -> Vec<[f32; 4]> {
     let mut edges: Vec<Edge> = Vec::new();
     let mut ys: Vec<f64> = Vec::new();
+    let mut horizontal = false;
     for poly in polys {
         for (k, &a) in poly.iter().enumerate() {
             let b = poly[(k + 1) % poly.len()];
             ys.push(a[1]);
+            horizontal |= a[1] as f32 == b[1] as f32;
             if a[1] < b[1] {
                 edges.push(Edge { x0: a[0], y0: a[1], x1: b[0], y1: b[1], dir: 1 });
             } else if a[1] > b[1] {
@@ -731,8 +686,40 @@ fn union_edges(polys: &[Vec<P>], rule: FillRule) -> Vec<[f32; 4]> {
             emit(&mut out, &edges[e], f);
         }
     }
+    horizontal |= out.iter().any(|e| e[1]==e[3]);
     out.retain(|e| e[1] != e[3]);
+    if horizontal { close_rows(&mut out); }
     out
+}
+
+// 扫描线求并只产生非水平边。旋转后水平边也有覆盖率，不能丢。
+// 在同一高度从左到右累计有向端点的缺口，相邻同向小段合并。不能直接加回源轮廓，
+// 因为求并可能已经消掉重叠区的部分水平边。
+fn close_rows(edges: &mut Vec<[f32;4]>) {
+    let mut events = Vec::with_capacity(edges.len()*2);
+    for &[x,y,u,v] in edges.iter() {
+        events.push((y,x,-1i32));
+        events.push((v,u,1));
+    }
+    events.sort_unstable_by(|a,b| (a.0+0.0).total_cmp(&(b.0+0.0)).then_with(|| a.1.total_cmp(&b.1)));
+    let mut i = 0;
+    let mut start = 0.0;
+    let mut winding = 0i32;
+    while i < events.len() {
+        let (y,x,_) = events[i];
+        let old = winding;
+        winding += events[i].2;
+        i += 1;
+        while i<events.len() && events[i].0==y && events[i].1==x {
+            winding += events[i].2;
+            i += 1;
+        }
+        if old!=winding {
+            if old>0 { edges.push([start,y,x,y]); }
+            if old<0 { edges.push([x,y,start,y]); }
+            start=x;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -740,7 +727,7 @@ mod tests {
     use super::*;
 
     /// 像素 [x0, x0+1]×[y0, y0+1] 里的环绕数积分（与 path.wgsl 的 cover 同一个式子，f64）
-    fn coverage(edges: &[[f32; 4]], x0: f64, y0: f64) -> f64 {
+    pub(super) fn coverage(edges: &[[f32; 4]], x0: f64, y0: f64) -> f64 {
         let mut acc = 0.0;
         for e in edges {
             let [ax, ay, bx, by] = e.map(|v| v as f64);
@@ -957,7 +944,7 @@ mod tests {
 
     #[test]
     fn svg_arcs_trace_the_circle() {
-        // 两段半圆弧拼成的圆：面积 πr²（三次曲线逼近 + 拆折线，差不到千分之一）
+        // 两段半圆弧拼成的圆：面积 πr²（按弦高拆折线，差不到千分之一）
         let mut pb = Sketch::new();
         let r = 6.0f32;
         pb.move_to(Point::new(Px(10.0 - r), Px(10.0)));

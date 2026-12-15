@@ -41,10 +41,8 @@ pub(crate) fn touches(view: &SilkyView, touches: &NSSet<UITouch>, _event: Option
             pane.dispatch(e);
         }
     }
-    // 手指按着没动：等长按，每帧检查一次
-    if pane.gestures.borrow().pending_since().is_some() {
-        request_frame();
-    }
+    // 手指按着没动：按剩余时长设一次性定时器等长按，不每帧空转 DisplayLink
+    pane.sync_hold_timer();
     // 点了一下聚焦着的输入框：用户收起过键盘的话再弹出来（焦点没变，界面不会再告诉平台）
     if tapped && pane.text.borrow().active {
         text_input::request_keyboard(true);

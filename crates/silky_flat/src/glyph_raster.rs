@@ -60,6 +60,9 @@ struct Poly {
 impl Poly {
     fn new(seg: &Seg) -> Self {
         let (a, b) = seg.power();
+        if matches!(seg, Seg::Line(..)) {
+            return Self { x: a, y: b, g: [0.0, a[0] * b[1], a[1] * b[1] * 0.5, 0.0, 0.0, 0.0, 0.0] };
+        }
         // x(t)·y′(t) 的各次项（y′ = b1 + 2b2 t + 3b3 t²），积分后第 k 次项除以 k + 1
         let p = [
             a[0] * b[1],
@@ -718,8 +721,15 @@ impl Outline {
         let m = self.replay(b).rasterize(overlaps)?;
         let n = i32::from(n);
         let pad = (-m.top).rem_euclid(n);
-        let mut data = vec![0; pad as usize * m.width as usize];
-        data.extend_from_slice(&m.data);
+        if pad == 0 {
+            return Some(m);
+        }
+        let mut data = m.data;
+        let old_len = data.len();
+        let extra = pad as usize * m.width as usize;
+        data.resize(old_len + extra, 0);
+        data.copy_within(0..old_len, extra);
+        data[..extra].fill(0);
         Some(Mask { top: m.top + pad, height: m.height + pad as u32, data, ..m })
     }
 
@@ -812,15 +822,21 @@ impl Outline {
             prev = Some(at + w - 1);
             at += w;
         }
+        if edges.len() < 2 {
+            return;
+        }
         let mut ys: Vec<f32> = (0..n).map(|i| self.pts[2 * i + 1]).collect();
         let y = |e: (usize, usize, usize), ys: &[f32]| (ys[e.1] + ys[e.2]) * 0.5;
         let span = |e: (usize, usize, usize)| (x(e.1).min(x(e.2)), x(e.1).max(x(e.2)));
         let mut changed = false;
         for (k, &e) in edges.iter().enumerate() {
             for &f in &edges[k + 1..] {
+                if f.0 != e.0 {
+                    break;
+                }
                 let (s, t) = (span(e), span(f));
                 let g = y(f, &plain) - y(e, &plain);
-                if f.0 != e.0 || s.1.min(t.1) - s.0.max(t.0) < 0.25 || !(0.5..=3.0).contains(&g.abs()) || (y(f, &ys) - y(e, &ys)) * g.signum() >= 0.5 * g.abs() {
+                if s.1.min(t.1) - s.0.max(t.0) < 0.25 || !(0.5..=3.0).contains(&g.abs()) || (y(f, &ys) - y(e, &ys)) * g.signum() >= 0.5 * g.abs() {
                     continue;
                 }
                 let moved = |e: (usize, usize, usize), ys: &[f32]| y(e, ys) - y(e, &plain);
@@ -888,11 +904,15 @@ impl Outline {
         }
         // 沿轮廓扩到一起被挪的那一片：每一圈轮廓的点在 contour 里是连续的一段
         let mut contour = vec![0usize; n];
+        let mut contour_end = vec![0usize; n];
         let mut on = vec![false; n];
         let (mut c, mut at) = (0, 0);
         for v in &self.verbs {
             let w = match v {
                 Verb::Move => {
+                    if at > c {
+                        contour_end[c] = at;
+                    }
                     c = at;
                     1
                 }
@@ -907,10 +927,12 @@ impl Outline {
             }
             at += w;
         }
+        if at > c {
+            contour_end[c] = at;
+        }
         let ring = |i: usize| {
             let start = contour[i];
-            let end = (start..n).find(|&k| contour[k] != start).unwrap_or(n);
-            (start, end)
+            (start, contour_end[start])
         };
         // 挪了的点沿轮廓前后走，当初和它挪得一样多（差不到 0.1 像素）的点跟着挪同样多，碰到挪得不一样的就停。
         // 挪的不是整行时只带对齐前一个像素以内、不在网格线上的点：被对齐整片挪过的地方可能很大，

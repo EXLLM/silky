@@ -78,6 +78,24 @@ pub struct FlatClip {
 }
 
 impl FlatClip {
+    // 与 vs_flat 一致。局部硬裁切没有渐隐，复用 edge 存标记、组编号和自身偏移。
+    // rect 存 x/y/宽/高，平移之后再算右下角并对齐，避免先取整时吞掉小数。
+    pub(crate) fn local(rect: [f32; 4], group: u32, offset: [f32; 2]) -> Self {
+        Self { rect, edge: [-1e30, group as f32, offset[0], offset[1]] }
+    }
+
+    pub(crate) fn resolved(self, clips: &[Self]) -> Self {
+        if self.edge[0] != -1e30 {
+            return self;
+        }
+        let Some(g) = clips.get(self.edge[1] as usize).map(|c| c.rect) else { return self };
+        let [left, top, w, h] = self.rect;
+        let x = left + (g[0] + self.edge[2]);
+        let y = top + (g[1] + self.edge[3]);
+        let rect = [x, y, x + w, y + h].map(|v| if (v - v.round()).abs() < 1e-3 { v.round() } else { v });
+        Self { rect, edge: [0.0; 4] }
+    }
+
     /// 染色也放在这张表里：颜色，染的程度（流光，见 motion.rs 的 sweep），带的中心 x 与半宽（设备像素，半宽为 0 时整个节点一起染）
     pub fn ink(color: [f32; 4], k: f32, center: f32, half: f32) -> Self {
         Self { rect: color, edge: [k, center, half, 0.0] }
@@ -98,7 +116,7 @@ pub struct FlatPaint {
     /// 渐变的终点色；阴影是偏移 x、y，σ，外扩
     pub fill2: [f32; 4],
     pub stroke: [f32; 4],
-    /// 描边宽度：上、右、下、左；阴影的第一个数大于 0.5 时挖空元素本身
+    /// 描边宽度：上、右、下、左；阴影的第一个数是挖空元素内部的程度（0..1）
     pub border: [f32; 4],
     /// 圆角：左上、右上、右下、左下
     pub radii: [f32; 4],
@@ -274,6 +292,11 @@ impl FlatLayer {
             self.patched(inst, inst + 1);
             self.touch(node, span);
         }
+    }
+
+    /// 将局部硬裁切还原到窗口设备坐标。
+    pub(crate) fn resolved_clip(&self, clip: usize) -> FlatClip {
+        self.clips[clip].resolved(&self.clips)
     }
 
     /// 一个节点此刻挪开多少（连同所在的组）

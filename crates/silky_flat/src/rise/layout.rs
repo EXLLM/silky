@@ -591,6 +591,12 @@ impl Layout {
             .unwrap_or_default();
         slots.clear();
         glyphs.clear();
+        if slots.capacity() > 8192 {
+            slots.shrink_to(1024);
+        }
+        if glyphs.capacity() > 16384 {
+            glyphs.shrink_to(2048);
+        }
 
         let mut info = Vec::with_capacity(lines.len());
         let mut top = Px(0.0);
@@ -658,22 +664,30 @@ impl Layout {
         layout.ords_mode = Some(mode);
 
         schedule.sync_after(ordinals as usize, now, cfg, floor_at);
-        for bg in layout.backgrounds.iter_mut().chain(&mut layout.strikes) {
+        layout.retime(schedule, style, now);
+        layout
+    }
+
+    /// 只改尚未入场的时刻时，复用分行、字槽、字形和装饰。
+    pub(super) fn retime(&mut self, schedule: &Schedule, style: &Style, now: f64) {
+        let cfg = &style.cfg;
+        let settle = f64::from(style.settle);
+        for bg in self.backgrounds.iter_mut().chain(&mut self.strikes) {
             bg.t0 = schedule.time_of(bg.ordinal as usize, cfg.reverse).unwrap_or(now);
         }
-        if layout.slots.is_empty() {
-            return layout;
+        if self.slots.is_empty() {
+            return;
         }
 
         let mut t_end = f64::NEG_INFINITY;
         let mut pending = false;
-        for li in 0..layout.info.len() {
-            let range = layout.info[li].slots.clone();
+        for li in 0..self.info.len() {
+            let range = self.info[li].slots.clone();
             if range.is_empty() {
                 continue;
             }
             let (mut lo, mut hi, mut waits) = (f64::INFINITY, f64::NEG_INFINITY, false);
-            for slot in &mut layout.slots[range] {
+            for slot in &mut self.slots[range] {
                 slot.t0 = schedule.time_of(slot.ordinal as usize, cfg.reverse).unwrap_or(now);
                 lo = lo.min(slot.t0);
                 if slot.t0.is_finite() {
@@ -683,15 +697,14 @@ impl Layout {
                 }
             }
             pending |= waits;
-            layout.info[li].t_min = lo;
+            self.info[li].t_min = lo;
             // 还有字没轮到的行不算画完：逐字画，没轮到的不画
-            layout.info[li].t_end = if waits { f64::INFINITY } else { hi };
+            self.info[li].t_end = if waits { f64::INFINITY } else { hi };
             t_end = t_end.max(hi);
         }
-        layout.end_time = t_end;
-        layout.pending = pending;
-        layout.animated = true;
-        layout
+        self.end_time = t_end;
+        self.pending = pending;
+        self.animated = true;
     }
 
     /// 此刻（排版时间轴）所有的字都落定了：可以整行静态绘制
@@ -753,11 +766,11 @@ impl Layout {
         self.full
             .get_or_init(|| {
                 let (mut slots, mut glyphs) = (Vec::new(), Vec::new());
-                for c in self.capture(0, usize::MAX, line_height, mode) {
+                self.visit_captured(0, usize::MAX, line_height, mode, |c| {
                     let start = glyphs.len() as u32;
                     glyphs.extend(c.glyphs.iter().map(|g| GlyphInst { x: c.slot.x + g.x, ..*g }));
                     slots.push(Slot { glyph_start: start, glyph_end: glyphs.len() as u32, ordinal: c.ord, ..c.slot });
-                }
+                });
                 Rc::new(FullSlots { slots, glyphs })
             })
             .clone()
@@ -767,8 +780,14 @@ impl Layout {
     /// 返回 (字素相对 a 的字节偏移, 字槽, 字形（x 相对字槽左缘）, 字素首字符)
     pub fn capture(&self, a: usize, b: usize, line_height: Px, mode: StaggerMode) -> Vec<Captured> {
         let mut out = Vec::new();
+        self.visit_captured(a, b, line_height, mode, |c| out.push(c));
+        out
+    }
+
+    fn visit_captured(&self, a: usize, b: usize, line_height: Px, mode: StaggerMode, mut visit: impl FnMut(Captured)) {
         let mut start = 0usize;
         let mut ord = 0u32;
+        let mut placed = Vec::new();
         for (line, info) in self.lines.iter().zip(&self.info) {
             let text = line.text.as_ref();
             let end = start + text.len();
@@ -782,7 +801,7 @@ impl Layout {
             let ul = &line.shape;
             let baseline = (line_height - ul.ascent - ul.descent) * 0.5 + ul.ascent;
             // 按字形顺序走一遍，记下每个字形所在的视觉行与行内 x（与 collect_slots 同样处理软折行）
-            let mut placed: Vec<(usize, usize, GlyphInst)> = Vec::new();
+            placed.clear();
             let mut row = 0usize;
             for (k, glyph) in ul.stamps.iter().enumerate() {
                 if line.rows.get(row + 1).is_some_and(|r| r.glyph == k) {
@@ -807,8 +826,8 @@ impl Layout {
             let on_boundary = text.is_char_boundary(from)
                 && matches!(GraphemeCursor::new(from, text.len(), true).is_boundary(text, 0), Ok(true));
             let from = if on_boundary { from } else { 0 };
-            let graphemes: Vec<(usize, &str)> = text[from..].grapheme_indices(true).map(|(o, g)| (from + o, g)).collect();
-            for (gi, &(off, g)) in graphemes.iter().enumerate() {
+            for (relative, g) in text[from..].grapheme_indices(true) {
+                let off = from + relative;
                 let at = start + off;
                 if at >= b {
                     break;
@@ -817,7 +836,7 @@ impl Layout {
                     continue;
                 }
                 let space = unit_of(g) == Unit::Space;
-                let next = graphemes.get(gi + 1).map_or(text.len(), |n| n.0);
+                let next = off + g.len();
                 let this_ord = ord;
                 ord += 1;
                 let mine: SmallVec<[(usize, usize, GlyphInst); 2]> = if sorted {
@@ -846,11 +865,10 @@ impl Layout {
                 } else {
                     mine.iter().map(|p| GlyphInst { x: p.2.x - first.x, ..p.2 }).collect()
                 };
-                out.push(Captured { off: at - a, ord: this_ord, slot, glyphs, ch: g.chars().next().unwrap_or(' ') });
+                visit(Captured { off: at - a, ord: this_ord, slot, glyphs, ch: g.chars().next().unwrap_or(' ') });
             }
             start = end + 1;
         }
-        out
     }
 
     /// 排版后最长一行的宽度
@@ -920,9 +938,15 @@ impl Layout {
                 }
                 // 逐字素取位置，同一视觉行的相邻字并成一块。各块只管自己这段字：折到下一行的那块等它自己的字开始才出现
                 let mut cur: Option<(Px, Px, Px, usize, usize)> = None; // (行内 y, 左, 右, 字节范围)
-                let push = |r: (Px, Px, Px, usize, usize), out: &mut Vec<BgRect>| {
+                let mut prev_byte = la;
+                let mut prev_ord = ordinal;
+                let mut push = |r: (Px, Px, Px, usize, usize), out: &mut Vec<BgRect>| {
                     let top = info.top + r.0 + (lh - h) * 0.5 + drop;
-                    let first = ordinal + ordinals_in(&text[la..r.3], mode) as u32;
+                    prev_ord += ordinals_in(&text[prev_byte..r.3], mode) as u32;
+                    let first = prev_ord;
+                    let span_ords = ordinals_in(&text[r.3..r.4], mode) as u32;
+                    prev_ord += span_ords;
+                    prev_byte = r.4;
                     // 色块比字宽出一点，版面却没有为它留位置：紧挨着别的字时不往外伸，不然盖到邻字上
                     let clear = |c: Option<char>| c.is_none_or(char::is_whitespace);
                     let pad = |c: Option<char>| match (strike, clear(c)) {
@@ -936,7 +960,7 @@ impl Layout {
                         color,
                         t0: f64::NEG_INFINITY,
                         ordinal: first,
-                        ord_end: first + ordinals_in(&text[r.3..r.4], mode) as u32,
+                        ord_end: first + span_ords,
                     });
                 };
                 for (gi, g) in text[la..lb].grapheme_indices(true) {

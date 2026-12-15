@@ -86,7 +86,7 @@ impl Row {
     }
     /// Frame::draws 里的编号。亮条还用最高两位记回弹、撞墙选项
     pub(crate) fn draw_index(&self) -> usize {
-        ((self.extra & !(crate::ui::STRIP_BOUNCE | crate::ui::STRIP_HITS | crate::ui::STRIP_LINK | crate::ui::STRIP_DRAWER)) >> 32) as usize
+        ((self.extra & !(crate::ui::STRIP_BOUNCE | crate::ui::STRIP_HITS | crate::ui::STRIP_LINK | crate::ui::STRIP_DRAWER | crate::ui::STRIP_SOFT_ENTRY)) >> 32) as usize
     }
     /// 有字要排。按内容定高的内嵌界面也量，但不是字
     #[inline]
@@ -232,7 +232,7 @@ impl<A> Get<A> {
 pub(crate) struct Act<A: 'static> {
     pub row: u32,
     pub on: On,
-    pub captures: bool,
+    pub len: u32,
     pub at: u32,
     pub call: Thunk<A>,
 }
@@ -246,7 +246,7 @@ impl<A> Copy for Act<A> {}
 
 /// 一段要跑的事件：闭包的字节拷了一份，表换了也还在
 pub struct Fire<A: 'static> {
-    bytes: Box<[std::mem::MaybeUninit<u128>]>,
+    bytes: smallvec::SmallVec<[std::mem::MaybeUninit<u128>; 2]>,
     call: Thunk<A>,
     arg: u64,
 }
@@ -331,6 +331,8 @@ pub(crate) struct Fit {
 
 /// 一次写出来的东西。两份交替用，稳定之后不再分配
 pub(crate) struct Frame<A: 'static> {
+    pub pose_epoch: u64,
+    pub pose_groups: Vec<u32>,
     pub rows: Vec<Row>,
     pub parent: Vec<u32>,
     pub tref: Vec<(u32, u32)>,
@@ -376,6 +378,7 @@ pub(crate) struct Frame<A: 'static> {
     pub comes: Vec<Come>,
     /// 按曲线挪开、淡化的（见 Ui::sweep），从哪一刻算起
     pub sweeps: Vec<Sweep>,
+    pub swept: Vec<(u32, u32)>,
     /// 引擎每帧按曲线挪开、淡化的（见 Ui::swing），按行排好
     pub swings: Vec<Swing>,
     /// 只建了一段的等高行：在哪个滚动区域里、从多高到多高、总共多高
@@ -420,6 +423,8 @@ pub(crate) struct ListUse {
 impl<A> Default for Frame<A> {
     fn default() -> Self {
         Self {
+            pose_epoch: 0,
+            pose_groups: Vec::new(),
             rows: Vec::new(),
             parent: Vec::new(),
             tref: Vec::new(),
@@ -450,6 +455,7 @@ impl<A> Default for Frame<A> {
             entries: Vec::new(),
             comes: Vec::new(),
             sweeps: Vec::new(),
+            swept: Vec::new(),
             swings: Vec::new(),
             windows: Vec::new(),
             until: 0.0,
@@ -460,6 +466,8 @@ impl<A> Default for Frame<A> {
 
 impl<A> Frame<A> {
     pub fn clear(&mut self) {
+        self.pose_epoch = 0;
+        self.pose_groups.clear();
         self.rows.clear();
         self.parent.clear();
         self.tref.clear();
@@ -488,6 +496,7 @@ impl<A> Frame<A> {
         self.entries.clear();
         self.comes.clear();
         self.sweeps.clear();
+        self.swept.clear();
         self.swings.clear();
         self.windows.clear();
         self.until = 0.0;
@@ -529,6 +538,11 @@ impl<A> Frame<A> {
         (0..self.sweeps.len()).filter(|&k| on(&self.sweeps[k])).collect()
     }
 
+    pub fn is_swept(&self, row: u32) -> bool {
+        let k = self.swept.partition_point(|&(start, _)| start <= row);
+        k > 0 && row < self.swept[k - 1].1
+    }
+
     /// 第 row 行自己按曲线走的（见 Ui::swing）
     pub fn swing_of(&self, row: u32) -> Option<&Swing> {
         self.swings.binary_search_by_key(&row, |s| s.row).ok().map(|k| &self.swings[k])
@@ -550,8 +564,7 @@ impl<A> Frame<A> {
 
     /// 取出来稍后跑：闭包的字节拷一份
     pub fn fire(&self, a: &Act<A>, arg: u64) -> Fire<A> {
-        // 闭包多长没有另记：到下一个闭包为止都拷走
-        let end = self.acts.iter().map(|x| x.at).filter(|at| *at > a.at).min().unwrap_or(self.bump.len() as u32);
-        Fire { bytes: self.bump[a.at as usize..end as usize].into(), call: a.call, arg }
+        let end = a.at + a.len;
+        Fire { bytes: smallvec::SmallVec::from_slice(&self.bump[a.at as usize..end as usize]), call: a.call, arg }
     }
 }

@@ -127,12 +127,12 @@ fn present(types: &[&str], mode: UIDocumentPickerMode, multiple: bool, folder: b
 
 /// 原处的文件夹在安全域里：开着访问权在后台线程里复制，复制完回主线程放掉
 fn copy_folder(url: Retained<NSURL>, reply: Reply, mtm: MainThreadMarker) {
-    // SAFETY: 主线程上的 NSURL；成对调用 stop（见下）
-    let scoped = unsafe { url.startAccessingSecurityScopedResource() };
     let Some(from) = url.path().map(|p| PathBuf::from(p.to_string())) else {
         reply.send(Err(anyhow!("the picked folder has no local path"))).ok();
         return;
     };
+    // SAFETY: 主线程上的 NSURL；成对调用 stop（见下）
+    let scoped = unsafe { url.startAccessingSecurityScopedResource() };
     let url = MainThreadBound::new(url, mtm);
     std::thread::spawn(move || {
         let copied = copy_into_picked(&from);

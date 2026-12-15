@@ -1,6 +1,7 @@
 //! 鼠标与滚动：悬停、按下、拖动、点击、命中测试、滚轮。
 
 use crate::ease::secs;
+use crate::flat::FlatLayer;
 use crate::fx::{Fade, HOVER_IN, HOVER_OUT, PRESS_IN, PRESS_OUT};
 use crate::*;
 use smallvec::SmallVec;
@@ -20,11 +21,13 @@ impl<A: 'static> Engine<A> {
         let mut on: SmallVec<[u32; 8]> = SmallVec::new();
         let mut cursor = CursorKind::Arrow;
         if let Some(p) = p {
+            let l = self.layer.borrow();
+            let sweep_now = if self.cur.sweeps.is_empty() { 0.0 } else { secs(crate::now()) };
             let mut floor = 0usize;
             for &i in self.hit_rows.iter().rev() {
                 let i = i as usize;
                 let r = &self.cur.rows[i];
-                if (i < floor && !self.contains_row(i, floor)) || !self.hit(i, p) {
+                if (i < floor && !self.contains_row(i, floor)) || !self.hit_in(&l, sweep_now, i, p) {
                     continue;
                 }
                 on.push(self.slot[i]);
@@ -65,7 +68,7 @@ impl<A: 'static> Engine<A> {
                 self.bars_due = true;
                 changed = true;
             } else {
-                self.step_bars(true);
+                self.step_bars(false);
                 changed |= self.bars_moving();
             }
         }
@@ -178,16 +181,20 @@ impl<A: 'static> Engine<A> {
     }
 
     /// 窗口里 p 处（设备像素）对第 i 行来说在哪：按曲线挪开的（见 Ui::sweep）挪回来
-    fn unswept(&self, i: usize, p: Point<f32>) -> Point<f32> {
+    fn unswept_at(&self, i: usize, p: Point<f32>, now: f64) -> Point<f32> {
         if self.cur.sweeps.is_empty() {
             return p;
         }
-        let now = secs(crate::now());
-        self.cur.swept(i as u32).into_iter().fold(p, |p, k| {
-            let s = &self.cur.sweeps[k];
-            let o = s.motion.pose(now - s.born).offset;
-            Point::new(p.x - o.x.0 * self.scale, p.y - o.y.0 * self.scale)
-        })
+        let row = i as u32;
+        let mut out = p;
+        for s in &self.cur.sweeps {
+            if s.row <= row && row < s.row + self.cur.rows[s.row as usize].len {
+                let o = s.motion.pose(now - s.born).offset;
+                out.x -= o.x.0 * self.scale;
+                out.y -= o.y.0 * self.scale;
+            }
+        }
+        out
     }
 
     /// 按曲线挪开的各行
@@ -297,13 +304,17 @@ impl<A: 'static> Engine<A> {
 
     /// 设备像素的点落在一行此刻的范围里
     pub(super) fn hit(&self, i: usize, p: Point<f32>) -> bool {
-        let p = self.unswept(i, p);
-        let l = self.layer.borrow();
+        let now = if self.cur.sweeps.is_empty() { 0.0 } else { secs(crate::now()) };
+        self.hit_in(&self.layer.borrow(), now, i, p)
+    }
+
+    fn hit_in(&self, l: &FlatLayer, sweep_now: f64, i: usize, p: Point<f32>) -> bool {
+        let p = self.unswept_at(i, p, sweep_now);
         let Some(n) = l.nodes.get(self.slot[i] as usize) else { return false };
         let d = l.shift(n);
         let (x, y) = (n.rect[0] + d[0], n.rect[1] + d[1]);
         let inside = p.x >= x && p.y >= y && p.x < x + n.rect[2] && p.y < y + n.rect[3];
-        let clip = l.clips.get(n.clip as usize).filter(|_| n.clip > 0.0);
+        let clip = (n.clip > 0.0).then(|| l.resolved_clip(n.clip as usize));
         inside && clip.is_none_or(|c| p.x >= c.rect[0] && p.y >= c.rect[1] && p.x < c.rect[2] && p.y < c.rect[3])
     }
 

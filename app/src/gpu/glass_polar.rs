@@ -20,7 +20,7 @@ pub(super) struct PolarPipes {
 }
 
 impl PolarPipes {
-    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, mode: super::FieldMode) -> Self {
         let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -32,8 +32,8 @@ impl PolarPipes {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("glass_polar_layout"), entries: &entries });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("glass_polar_pipeline_layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipelines = [&POLAR_ONE, &POLAR_TWIN].map(|images| {
-            let module = join(&[&SHADER, &GLASS_POLAR, images]).module(device, "glass_polar_shader");
-            [Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), None].map(|blend| glass_pipeline(device, "glass_polar", &pipeline_layout, &module, format, blend))
+            let module = join(&[&SHADER, &super::GLASS_FIELD, &GLASS_POLAR, images]).module(device, "glass_polar_shader");
+            [Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), None].map(|blend| glass_pipeline(device, "glass_polar", &pipeline_layout, &module, format, blend, mode))
         });
         Self { layout, pipelines, groups: Mutex::default() }
     }

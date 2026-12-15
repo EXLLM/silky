@@ -93,7 +93,7 @@ impl Kit {
         if !self.page.bright_bar {
             return;
         }
-        let rest = Rest { fades: true, still: !bounce, alt: true, link: true, ..Rest::default() };
+        let rest = Rest { fades: true, still: !bounce, alt: true, link: true, soft_entry: true, ..Rest::default() };
         ui.bar_with(if self.bar.is_some() { &BAR_GLASS } else { &ROW_BAR }, rest, self.bar.map(bright));
     }
 
@@ -103,7 +103,7 @@ impl Kit {
         if !self.page.bright_bar {
             return;
         }
-        ui.bar_with(if self.bar.is_some() { &BAR_GLASS } else { &BAR }, Rest { link: true, ..Rest::default() }, self.bar.map(bright));
+        ui.bar_with(if self.bar.is_some() { &BAR_GLASS } else { &BAR }, Rest { link: true, soft_entry: true, ..Rest::default() }, self.bar.map(bright));
     }
 
     /// 小标题：图标与字
@@ -269,7 +269,7 @@ impl Kit {
     /// 列表里的亮条。只跟光标的（入口列表）与别的框交接（Rest::link），有选中项的照旧
     pub(in crate::view) fn list_bar<A: 'static>(&self, ui: &mut Ui<A>, rest: Rest) {
         if self.page.bright_bar {
-            ui.bar_with(if self.bar.is_some() { &LIST_GLASS } else { &LIST_BAR }, Rest { link: true, ..rest }, self.bar.map(bright));
+            ui.bar_with(if self.bar.is_some() { &LIST_GLASS } else { &LIST_BAR }, Rest { link: true, soft_entry: true, ..rest }, self.bar.map(bright));
         }
     }
 
@@ -386,7 +386,6 @@ impl Kit {
                     None
                 };
                 groove(ui);
-                let knob = if s.glass { SLIDER_KNOB[held] } else { SLIDER_KNOB[held].fill(PANEL) };
                 let (shift, knob) = match pose {
                     Some(p) => {
                         if p.moving {
@@ -395,18 +394,24 @@ impl Kit {
                         // 贴着边框还往外的横向压扁，竖向撑开一点
                         let sq = KNOB_SQUASH * (p.press / (knob::REACH - knob::ROOM)).min(1.0);
                         let (w, h) = (SLIDER_D - sq, SLIDER_D + sq * 0.6);
-                        (p.shift, knob.abs(0.0, (SLIDER_H - h) * 0.5).margin_l(-w * 0.5).size(w, h))
+                        (p.shift, SLIDER_KNOB.abs(0.0, (SLIDER_H - h) * 0.5).margin_l(-w * 0.5).size(w, h))
                     }
-                    None => (0.0, knob),
+                    None => (0.0, SLIDER_KNOB),
                 };
                 let knob = ui.styled(knob.left_part(s.at));
+                let glass = self.control.filter(|_| s.glass);
+                let face = ui.styled(SLIDER_FACE[held].fill(if s.glass { Ink::NONE } else { PANEL }));
                 ui.node(knob, 2, |ui| {
                     if shift != 0.0 {
                         ui.shift(shift, 0.0);
                     }
-                    if let Some(g) = self.control.filter(|_| s.glass) {
-                        ui.draw(&COVER, 0, move |d, w| paint_glass_fill(w, g, d.bounds, SLIDER_D * 0.5));
-                    }
+                    ui.leaf(&SLIDER_SHADOW[0][held], 0);
+                    ui.leaf(&SLIDER_SHADOW[1][held], 1);
+                    ui.node(face, 2, |ui| {
+                        if let Some(g) = glass {
+                            ui.draw(&COVER, 0, move |d, w| paint_glass_fill(w, g, d.bounds, SLIDER_D * 0.5));
+                        }
+                    });
                 });
             });
         });
@@ -648,12 +653,14 @@ static GROOVE_TINT: Skin = cover().fill(LINE);
 const GROOVE_FILL: Skin = block().abs(0.0, 0.0).h_full().round(ROUND).fill(ACCENT);
 /// 圆点贴着边框时至多压扁多少（px）
 const KNOB_SQUASH: f32 = 4.0;
-const SLIDER_KNOB: [Skin; 2] = {
-    const K: Skin = block().abs(0.0, (SLIDER_H - SLIDER_D) * 0.5).margin_l(-SLIDER_D * 0.5).size(SLIDER_D, SLIDER_D).round(ROUND);
-    [
-        K.border(1.0, KNOB_RIM).shadows(&[Shadow { ink: SLIDE_SHADOW, dx: 0.0, dy: 1.0, blur: 2.0, spread: 0.0, outer: false }]),
-        K.border(1.0, ACCENT).shadows(&[Shadow { ink: SLIDE_SHADOW_HELD, dx: 0.0, dy: 1.0, blur: 4.0, spread: 0.0, outer: false }]),
-    ]
+const SLIDER_KNOB: Skin = block().abs(0.0, (SLIDER_H - SLIDER_D) * 0.5).margin_l(-SLIDER_D * 0.5).size(SLIDER_D, SLIDER_D);
+const SLIDER_FACE: [Skin; 2] = [cover().round(ROUND).border(1.0, KNOB_RIM), cover().round(ROUND).border(1.0, ACCENT)];
+/// 松手和按下的两层投影随不透明度交替显现，快速反向时接着当前进度走。
+static SLIDER_SHADOW: [[Skin; 2]; 2] = {
+    const S: Skin = cover().round(ROUND).ease_on(0.18, Curve::EASE_IN_OUT);
+    const REST: Skin = S.shadows(&[Shadow { ink: SLIDE_SHADOW, dx: 0.0, dy: 1.0, blur: 2.0, spread: 0.0, outer: false }]);
+    const HELD: Skin = S.shadows(&[Shadow { ink: SLIDE_SHADOW_HELD, dx: 0.0, dy: 1.0, blur: 4.0, spread: 0.0, outer: false }]);
+    [[REST, REST.opacity(0.0)], [HELD.opacity(0.0), HELD]]
 };
 
 static SECTION: Skin = row().center().gap(7.0);
@@ -686,12 +693,12 @@ static KNOB_GLASS: Skin = KNOB_BASE.abs(2.0, 2.0).shadows(KNOB_SHADOWS);
 
 static SEG_FRAME: [Skin; 2] = {
     const F: Skin = block().round(8.0).pad(3.0);
-    [F.border(1.0, EDGE).fill(FIELD), F.border(1.0, Ink::NONE)]
+    [F.border(1.0, EDGE).fill(PANEL), F.border(1.0, Ink::NONE)]
 };
 /// 选择框：传输协议、模型列表、入口列表
 pub(in crate::view) static SELECT: [Skin; 2] = {
     const F: Skin = block().round(8.0).pad(4.0);
-    [F.border(1.0, EDGE).fill(FIELD), F.border(1.0, Ink::NONE)]
+    [F.border(1.0, EDGE).fill(PANEL), F.border(1.0, Ink::NONE)]
 };
 static SEG_TRACK: Skin = row().h(34.0);
 static SEG_LOW: Skin = row().h(30.0);

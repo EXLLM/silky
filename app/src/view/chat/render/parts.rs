@@ -9,18 +9,19 @@ use silky_flat::rise::{ordinals_in, CharRiseConfig, LoadFeed, RiseText};
 use silky_flat::*;
 use silky_flat::{block, row, ty, Rest, Shadow, Type, ANY, ROUND};
 
+use crate::consts::LINE_HEIGHT;
 use crate::data::store::{AttachKind, Attachment, Surface};
 use crate::gpu::paint_glass_fill;
 use crate::i18n::tr;
 use crate::text::message::{Message, Role, BOX_PAD};
 use crate::theme::{bar_glass, hairline_width, stream_rise, Theme};
-use crate::util::{alpha_linear, mix, smootherstep};
+use crate::util::{alpha_linear, mix, smootherstep, snap_px};
 use crate::view::chat::attach_card;
 use crate::view::chat::calls;
 use crate::view::chat::load_front::{cue, LoadFront};
 use crate::view::chat::md_motion::Enter;
 use crate::view::chat::md_render::{wants_full_width, Md, Thinks, BODY};
-use crate::view::chat::msg_actions::{MsgAction, BAR_H, PILL_H, PILL_TOP, SLIDE_ROOM};
+use crate::view::chat::msg_actions::{MsgAction, BAR_H, PILL_H, PILL_TOP, PRESS_HOLD, SLIDE_ROOM};
 use crate::view::chat::sources;
 use crate::view::widgets::ink::{DANGER, HEAD, MUTED, MUTED_FAINT};
 use crate::view::widgets::blur::{glass_of, text_sigma};
@@ -115,18 +116,27 @@ pub(super) fn panel_bg(ui: &mut Pen, sc: &Scene, frame: Option<(f32, f32)>, ink:
         ui.draw(skin, 0, move |d, w| Goo::new(d.bounds, 16.0, swell, split.as_ref()).paint_glass(w, g));
         return;
     }
-    if swell > 0.0 || split.is_some() {
-        let under = ui.styled(skin);
-        ui.draw(under, 2, move |d, w| Goo::new(d.bounds, 16.0, swell, split.as_ref()).paint_solid(w, bg));
+    let shaped = swell > 0.0 || split.is_some();
+    if bg.a > 0.004 {
+        let shade = if sc.theme.dark { 0.05 * bg.a } else { (0.45 * bg.a).min(0.11) };
+        let ink = ui.ink(hsl(0.0, 0.0, 0.0, shade));
+        let shadows = ui.shadows(&[Shadow { ink, dx: 0.0, dy: 1.0, blur: 4.0, spread: 0.0, outer: false }]);
+        if shaped {
+            // 工具栏分裂时底色改由 Goo 画，阴影仍要在底色下面。
+            let under = ui.styled(skin.shadows(shadows));
+            ui.leaf(under, 0);
+        } else {
+            skin = skin.shadows(shadows);
+        }
+    }
+    if shaped {
+        let fill = ui.styled(skin);
+        ui.draw(fill, 2, move |d, w| Goo::new(d.bounds, 16.0, swell, split.as_ref()).paint_solid(w, bg));
     } else {
         skin = skin.fill(ui.ink(bg));
     }
     if hairline_width() > 0.0 {
         skin = skin.border(1.0, ui.ink(alpha_linear(sc.theme.input_bd, 0.85 * bg.a)));
-    }
-    if bg.a > 0.004 {
-        let ink = ui.ink(hsl(0.0, 0.0, 0.0, 0.05 * bg.a));
-        skin = skin.shadows(ui.shadows(&[Shadow { ink, dx: 0.0, dy: 1.0, blur: 4.0, spread: 0.0, outer: false }]));
     }
     let skin = ui.styled(skin);
     ui.leaf(skin, 1);
@@ -383,7 +393,7 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
     let glass = glass_of(&sc.look.glass, surface).filter(|_| shows).map(|g| g.tint(base).ink(fg_ink(theme, !own, is_user, &sc.look)).shadow(page.toolbar_shadow));
     let tint = (shows && glass.is_none() && base.a > 0.0).then_some(base);
     let region = ui.styled(block().w_full().fixed().h(area));
-    let clip = ui.styled(block().pin(0.0, -BTN_PAD, ANY, -BTN_PAD).h(area + SLIDE_ROOM).hidden());
+    let clip = block().pin(0.0, -BTN_PAD, ANY, -BTN_PAD).h(area + SLIDE_ROOM).hidden();
     // 有底的时候小气泡从气泡里分出来：整排收回到气泡的边上（没有底时往外挪出 BTN_PAD，首个按钮的字与消息的字对齐）
     let inset = if glass.is_some() || tint.is_some() { BTN_PAD } else { 0.0 };
     let mut bar = row().h(PILL_H).center().gap(page.toolbar_gap).round(ROUND).hazy();
@@ -404,11 +414,12 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
         _ => 0.0,
     };
     // 结束阅读只在用得上时出现；继续生成只在回复上有（不是最后一条时灰着，同别的点不了的按钮）
+    let pressed = st.press.map(|(a, _)| a);
     let shown: SmallVec<[MsgAction; 10]> = MsgAction::ALL
         .into_iter()
         .zip(enabled)
         .filter(|&(a, on)| match a {
-            MsgAction::End => on,
+            MsgAction::End => on || pressed == Some(a),
             MsgAction::Continue => m.role == Role::Assistant,
             _ => true,
         })
@@ -439,7 +450,7 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
         ui.again();
     }
     ui.node(region, 0, |ui| {
-        ui.node(clip, 0, |ui| {
+        let contents = |ui: &mut Pen| {
             ui.opacity(k * enter.o);
             ui.node(bar, 0, |ui| {
                 ui.shift(0.0, lift);
@@ -462,27 +473,30 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
                 if let Some(fill) = fill {
                     ui.draw(&COVER, 0, move |d, w| fill.paint(w, d.bounds, lift));
                 }
-                // 光标所在的按钮底下是一个小圆形亮条（形状同工具栏的底）：在按钮之间滑动，玻璃跟着亮条的设置。
-                // 页面自定义里亮条的透明度乘在颜色上：实色时就是浓淡，玻璃时是着色的浓淡（见 paint_bright_rect）
-                if page.bright_bar && st.press.is_none() {
+                // 亮条随展开渐显。按下按钮后保留这条的退场，和按钮自己的执行动画接上。
+                if page.bright_bar {
+                    const PRESS_FADE: f32 = 0.075;
+                    let ready = smootherstep((st.spread - 0.25) / 0.65);
+                    let release = st.press.map_or(1.0, |(_, p)| 1.0 - smootherstep(p * PRESS_HOLD / PRESS_FADE));
                     let (color, glass) = (alpha_linear(theme.toolbar_bar, theme.toolbar_bar.a * page.toolbar_bar_alpha), bar_glass());
-                    ui.bar_drawn(&COVER, Rest { still: true, ..Rest::default() }, move |d, w| {
-                        paint_bright_rect(w, d.bounds, ACTION_H * 0.5, color, d.alpha, glass)
+                    let rest = Rest { home: true, drawer: true, soft_entry: true, ..Rest::default() };
+                    ui.bar_drawn(&COVER, rest, move |d, w| {
+                        paint_bright_rect(w, d.bounds, d.radius, color, d.alpha * ready * release, glass)
                     });
                 }
                 let n = shown.len().max(1) as f32;
                 for (j, &a) in shown.iter().enumerate() {
                     let on = enabled[a as usize];
                     let live = on && live_bar;
+                    let me = st.press.filter(|p| p.0 == a);
                     // 删除一直是红字：只在悬停时变红的话，点下后悬停清掉、字退回普通的颜色，换成“删除中…”时也成了换色、看不到换字
-                    let tone = if !on {
+                    let tone = if !on && me.is_none() {
                         2
                     } else if a == MsgAction::Delete {
                         1
                     } else {
                         0
                     };
-                    let me = st.press.filter(|p| p.0 == a);
                     // 进行中是“……中”；做完了（过了 PRESS_HOLD）换回点下前的字，同“测试中… → 测试”
                     let busy = me.is_some_and(|p| p.1 < 1.0);
                     let label = match (a, me) {
@@ -521,7 +535,9 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
                             });
                         }
                         if live {
-                            ui.cell(ACTION_H * 0.5);
+                            if pressed.is_none() {
+                                ui.cell(ACTION_H * 0.5);
+                            }
                             ui.on_hover(move |w, _, on| {
                                 if let Some(c) = w.chat_by_id_mut(cid).filter(|c| on && c.action_hover != Some((id, a))) {
                                     c.action_hover = Some((id, a));
@@ -540,12 +556,64 @@ pub(super) fn toolbar(ui: &mut Pen, sc: &Scene, seat: &Seat, m: &Message, feed: 
                     });
                 }
             });
-        });
+        };
+        let width = c.shared.viewport.get().0;
+        if crate::MOBILE || (width > 0.0 && width < 400.0) {
+            let scroller = ToolbarScroll {
+                spot: m.bar_spot.clone(),
+                inset,
+                direction: if is_user { -1.0 } else { 1.0 },
+                room: Cell::new(0.0),
+                live: live_bar && st.spread >= 0.9,
+                // 收回或执行按钮时，沿原来的展开/收拢进度退回消息的一端。
+                fraction: st.press.map_or(st.spread.clamp(0.0, 1.0), |(_, t)| 1.0 - glide(t, false)),
+            };
+            let clip = ui.styled(clip.scrolls());
+            ui.scroller(clip, 0, Rc::new(scroller), contents);
+        } else {
+            let clip = ui.styled(clip);
+            ui.node(clip, 0, contents);
+        }
         // 还没轮到：露出来了才登记（看不见的不登记，滚到了再出来），按它在阅读顺序里的位置开始
         if at.is_nan() && !seat.gate.hold {
             ui.node(&STARTER, 1, |ui| cue(ui, feed, &m.toolbar_at, TOOLBAR_CHARS, None));
         }
     });
+}
+
+struct ToolbarScroll {
+    spot: Rc<crate::text::message::BarSpot>,
+    inset: f32,
+    direction: f32,
+    room: Cell<f32>,
+    live: bool,
+    fraction: f32,
+}
+
+impl Scroller for ToolbarScroll {
+    fn measured(&self, view: Rect<Px>, content: f32) {
+        let room = (content + self.inset - f32::from(view.width)).max(0.0);
+        self.room.set(room);
+        self.spot.scroll.set(self.spot.scroll.get().min(room));
+    }
+
+    fn step(&self, _: std::time::Instant, scale: f32) -> (f32, bool) {
+        (snap_px(self.direction * self.spot.scroll.get() * self.fraction, scale), false)
+    }
+
+    fn wheel(&self, e: &WheelInput) -> bool {
+        let delta = e.delta.in_px(Px(LINE_HEIGHT));
+        let x = f32::from(delta.x) + if e.mods.shift { f32::from(delta.y) } else { 0.0 };
+        if !self.live || self.room.get() == 0.0 || x == 0.0 {
+            return false;
+        }
+        self.spot.scroll.set((self.spot.scroll.get() - x * self.direction).clamp(0.0, self.room.get()));
+        true
+    }
+
+    fn sideways(&self) -> bool {
+        true
+    }
 }
 
 /// 点下后按钮上的字

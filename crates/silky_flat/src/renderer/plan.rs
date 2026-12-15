@@ -43,16 +43,28 @@ impl Renderer {
     /// 这一帧从哪画起、重画哪一块（见 damage.rs）
     pub(super) fn plan(&mut self, scene: &Scene, batches: &[Batch], nodes: &[NodeGpu], clear: crate::Srgba, size: [u32; 2], same: bool) -> Plan {
         let rect = |b: Rect<f32>| [b.x, b.y, b.x + b.width, b.y + b.height];
-        let customs: Vec<CustomKey> = scene
-            .customs
-            .iter()
-            .map(|c| {
-                let info = self.info(c, nodes);
-                CustomKey { bounds: rect(info.bounds), clip: rect(info.clip), opacity: info.opacity, shift: info.shift, backdrop: c.draw.backdrop() }
-            })
-            .collect();
-        let flats: Vec<FlatKey> = scene.flats.iter().map(FlatKey::of).collect();
-        self.painted.plan(&Now { scene, batches, nodes, customs: &customs, flats: &flats, tables: Some(&self.flats), at: self.now, clear: [clear.r, clear.g, clear.b, clear.a], size, same })
+        let mut customs = std::mem::take(&mut self.painted.scratch_customs);
+        customs.clear();
+        customs.extend(scene.customs.iter().map(|c| {
+            let info = self.info(c, nodes);
+            CustomKey { bounds: rect(info.bounds), clip: rect(info.clip), opacity: info.opacity, shift: info.shift, backdrop: c.draw.backdrop() }
+        }));
+        let mut flats = std::mem::take(&mut self.painted.scratch_keys);
+        flats.clear();
+        if !self.flats.dirty
+            && self.painted.flats.len() == scene.flats.len()
+            && self.painted.flats.iter().zip(&scene.flats).all(|(k, f)| k.matches(f))
+        {
+            flats.extend_from_slice(&self.painted.flats);
+        } else {
+            self.painted.flat_bounds.clear();
+            self.painted.flat_chunks.clear();
+            flats.extend(scene.flats.iter().map(|f| FlatKey::of(f, &mut self.painted.flat_bounds, &mut self.painted.flat_chunks)));
+        }
+        let plan = self.painted.plan(&Now { scene, batches, nodes, customs: &customs, flats: &flats, tables: Some(&self.flats), at: self.now, clear: [clear.r, clear.g, clear.b, clear.a], size, same });
+        self.painted.scratch_customs = customs;
+        self.painted.scratch_keys = flats;
+        plan
     }
 
     pub(super) fn backdrop_texture(&mut self, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {

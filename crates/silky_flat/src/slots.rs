@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::motion::Live;
 use crate::rise::{Gauge, Layout};
-use crate::solve::{CacheKey, Inputs};
+use crate::solve::{CacheKey, Inputs, Plan};
 use crate::text::{GlyphRun, Laid, Shaped};
 
 /// 累计的样子：挪开多少（逻辑像素）、多不透明、多糊
@@ -68,6 +68,7 @@ pub(crate) struct Slots {
     /// 排过、还没摆
     pub touched: Vec<bool>,
     pub placed: Vec<bool>,
+    pub plan: Vec<Plan>,
     pub perf: Vec<Option<(Inputs, Size<f32>)>>,
     pub cache: Vec<SmallVec<[(CacheKey, Size<f32>); 6]>>,
     /// 伸缩途中定下的高度（NaN 没有）
@@ -76,6 +77,7 @@ pub(crate) struct Slots {
     pub span: Vec<(u32, u32)>,
     /// 图元要重发
     pub stale: Vec<bool>,
+    pub text_clipped: Vec<bool>,
     pub shaped: Vec<Option<(u64, Rc<Shaped>)>>,
     pub run: Vec<Option<Rc<GlyphRun>>>,
     pub prose: Vec<Option<Box<ProseMem>>>,
@@ -92,6 +94,9 @@ pub(crate) struct Slots {
     pub mine: Vec<Acc>,
     /// 这一帧要重算节点
     pub due: Vec<bool>,
+    /// 是否已在 Engine::live 中。释放后槽号可能仍在队列里，复用时保留标记。
+    pub queued: Vec<bool>,
+    pub local_cut: Vec<bool>,
     pub id: Vec<u64>,
     pub free: Vec<u32>,
 }
@@ -114,11 +119,13 @@ impl Slots {
         self.out[i] = Rect::default();
         self.touched[i] = true;
         self.placed[i] = false;
+        self.plan[i] = Plan::default();
         self.perf[i] = None;
         self.cache[i].clear();
         self.height[i] = f32::NAN;
         self.span[i] = (0, 0);
         self.stale[i] = true;
+        self.text_clipped[i] = false;
         self.shaped[i] = None;
         self.run[i] = None;
         self.prose[i] = None;
@@ -140,11 +147,13 @@ impl Slots {
         self.out.push(Rect::default());
         self.touched.push(true);
         self.placed.push(false);
+        self.plan.push(Plan::default());
         self.perf.push(None);
         self.cache.push(SmallVec::new());
         self.height.push(f32::NAN);
         self.span.push((0, 0));
         self.stale.push(true);
+        self.text_clipped.push(false);
         self.shaped.push(None);
         self.run.push(None);
         self.prose.push(None);
@@ -156,6 +165,8 @@ impl Slots {
         self.over.push([u32::MAX; 2]);
         self.mine.push(Acc::STILL);
         self.due.push(false);
+        self.queued.push(false);
+        self.local_cut.push(false);
         self.id.push(0);
         self.rel.len() as u32 - 1
     }

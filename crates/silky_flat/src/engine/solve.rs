@@ -36,30 +36,85 @@ impl<A: 'static> Engine<A> {
         // 伸缩、换字途中：先按没对齐到像素的高度排一遍记下各行，再按对齐的排。两遍差出来的是对齐舍掉的零头
         // 让各行挪了多少、高了多少，不管怎么排（靠下、居中、有占满剩余的）都对；画的时候补上（见 spread_ease）
         let swaps = self.swaps_resizing();
-        if self.ease.is_empty() && !swaps && !self.fit_ease {
+        let out = if !swaps && !self.fit_ease && let Some(out) = self.stack_animation(avail) {
+            out
+        } else if self.ease.is_empty() && !swaps && !self.fit_ease {
             self.gaps.clear();
             self.exact_root = None;
-            return self.pass(avail, true);
-        }
-        self.unround(true, swaps);
-        self.pass(avail, false);
-        // 用了缓存的行不算重排过，位置却是外面重摆的：整张都记下
-        let exact = self.s.rel.clone();
-        self.unround(false, swaps);
-        let out = self.pass(avail, true);
+            self.pass(avail, true, false)
+        } else {
+            self.unround(true, swaps);
+            let x = self.pass(avail, false, false);
+            self.unround(false, swaps);
+            self.gaps.clear();
+            self.recorded.resize(self.s.rel.len(), false);
+            let out = self.pass(avail, true, true);
+            self.exact_root = ((x.width - out.width).abs() >= 1e-3 || (x.height - out.height).abs() >= 1e-3).then_some(x);
+            // 只比较第二遍写过的槽（包括缓存命中但被父级重新定位的行）。
+            self.gaps.retain_mut(|(at, d)| {
+                let i = *at as usize;
+                self.recorded[i] = false;
+                let a = self.s.rel[i];
+                *d = [d[0] - a.x, d[1] - a.y, d[2] - a.height].map(|v| if v.abs() < 1e-3 { 0.0 } else { v });
+                i != 0 && *d != [0.0; 3]
+            });
+            out
+        };
+        self.any_l = false;
+        self.need_settle = true;
+        out
+    }
+
+    /// 自然高度的简单竖排：单个块的伸缩不影响兄弟的尺寸。只排对齐的一遍，
+    /// 精确位置沿主轴累加。块内部必须与它的高度无关，否则仍用双遍。
+    fn stack_animation(&mut self, avail: Size<Room>) -> Option<Size<f32>> {
+        let &[(row, exact)] = self.ease.as_slice() else { return None };
         let root = self.slot[0] as usize;
-        let (x, a) = (exact[root].size(), self.s.rel[root].size());
-        self.exact_root = ((x.width - a.width).abs() >= 1e-3 || (x.height - a.height).abs() >= 1e-3).then_some(x);
+        let i = row as usize;
+        if !self.s.plan[root].stack() || !self.s.height[root].is_nan() || self.cur.parent[i] != 0
+            || self.cur.rows[i].style().moves.down_only || !exact.is_finite() || exact < 0.0 {
+            return None;
+        }
+        let rows = &self.cur.rows;
+        let end = i + rows[i].len as usize;
+        for child in &rows[i + 1..end] {
+            let l = &child.style().l;
+            if child.len != 1 || !matches!(l.size.height, Extent::Px(_))
+                || *l != (Layout { size: l.size, ..Layout::BASE }) {
+                return None;
+            }
+        }
+        let gap = rows[0].style().l.gap.height;
+        let out = self.pass(avail, true, false);
         self.gaps.clear();
-        for (at, (r, a)) in exact.iter().zip(&self.s.rel).enumerate().skip(1) {
-            let at = at as u32;
-            // 两遍各自的浮点误差不算
-            let d = [r.x - a.x, r.y - a.y, r.height - a.height].map(|v| if v.abs() < 1e-3 { 0.0 } else { v });
+        self.recorded.resize(self.s.rel.len(), false);
+        let mut j = 1;
+        let (mut y, mut sum, mut count) = (0.0, 0.0, 0usize);
+        while j < self.cur.rows.len() {
+            let at = self.slot[j];
+            let rect = self.s.rel[at as usize];
+            let h = if j == i { exact } else { rect.height };
+            if count != 0 {
+                y += gap;
+            }
+            let delta = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
+            let d = [0.0, delta(y - rect.y), delta(h - rect.height)];
             if d != [0.0; 3] {
                 self.gaps.push((at, d));
             }
+            y += h;
+            sum += h;
+            count += 1;
+            j += self.cur.rows[j].len as usize;
         }
-        out
+        // 同通用路径：容器高度最后一次加总间隙，位置则逐项加间隙。
+        let height = sum + gap * (count - 1) as f32;
+        self.exact_root = ((height - out.height).abs() >= 1e-3).then_some(Size::new(out.width, height));
+        // 表头占槽 0，根本身也有绘制矩形，和双遍一样补上它的高度差。
+        if self.exact_root.is_some() {
+            self.gaps.push((root as u32, [0.0, 0.0, height - out.height]));
+        }
+        Some(out)
     }
 
     /// 整块按伸缩途中没对齐到像素的高度排出来有多大；没在伸缩、两样一样的为 None。
@@ -82,7 +137,10 @@ impl<A: 'static> Engine<A> {
         if swaps {
             for k in 0..self.special.len() {
                 let i = self.special[k] as usize;
-                if self.cur.rows[i].is(flag::SWAP) {
+                let at = self.slot[i] as usize;
+                if self.cur.rows[i].is(flag::SWAP)
+                    && self.s.live[at].as_ref().and_then(|l| l.swap.as_ref()).is_some_and(|s| s.resize.is_some())
+                {
                     self.dirty_up(i);
                 }
             }
@@ -98,7 +156,7 @@ impl<A: 'static> Engine<A> {
     }
 
     /// 排一遍。snap：按对齐到像素的排（换字途中的高度、内嵌的界面），否则按没对齐的
-    fn pass(&mut self, avail: Size<Room>, snap: bool) -> Size<f32> {
+    fn pass(&mut self, avail: Size<Room>, snap: bool, record: bool) -> Size<f32> {
         let mut fit_ease = false;
         let grid = self.snap();
         let Self { cur, slot, s, te, pool, computed, scale, column_wrap, now, fitted, .. } = self;
@@ -114,10 +172,10 @@ impl<A: 'static> Engine<A> {
             let at = slot[row as usize] as usize;
             let r = &cur.rows[row as usize];
             if r.is(flag::EMBEDDED) {
-                let Some(fit) = cur.fits.iter().find(|f| f.row == row) else { return Size::new(0.0, 0.0) };
+                let Ok(k) = cur.fits.binary_search_by_key(&row, |f| f.row) else { return Size::new(0.0, 0.0) };
+                let fit = &cur.fits[k];
                 let (s, x) = ((fit.gauge)(width, false), (fit.gauge)(width, true));
-                fitted.retain(|f| f.0 != r.id);
-                fitted.push((r.id, width, s, x));
+                fitted.insert(r.id, (width, s, x));
                 fit_ease |= s != x;
                 return if snap { s } else { x };
             }
@@ -143,7 +201,8 @@ impl<A: 'static> Engine<A> {
             }
         };
         // 整块的高度照 Engine::snap 凑整（页面缩放途中不凑或交接着凑，同 place）：比例每帧在变，按此刻的凑出来的高度一帧一变
-        let mut solver = Solver { rows: &cur.rows, slot, s, measure: &mut measure, snap: grid, column_wrap: *column_wrap, item_pool: pool, computed };
+        let original = record.then_some(OriginalRects { recorded: &mut self.recorded, entries: &mut self.gaps });
+        let mut solver = Solver { original, rows: &cur.rows, slot, s, measure: &mut measure, snap: grid, column_wrap: *column_wrap, item_pool: pool, computed };
         let out = solver.root(RowIx(0), avail);
         s.shaped = shaped;
         s.live = live;
@@ -206,37 +265,38 @@ impl<A: 'static> Engine<A> {
         self.nudge.resize(n, [0.0; 2]);
         self.drift.resize(n, [0.0; 2]);
         self.stretch.resize(n, 0.0);
-        let mut was: SmallVec<[(u32, f32); 16]> = SmallVec::new();
-        for k in 0..self.spread.len() {
-            let at = self.spread[k] as usize;
-            was.push((at as u32, self.stretch[at]));
-            (self.nudge[at], self.stretch[at]) = ([0.0; 2], 0.0);
-        }
-        self.spread.clear();
-        for k in 0..self.gaps.len() {
-            let (at, [dx, dy, dh]) = self.gaps[k];
-            (self.nudge[at as usize], self.stretch[at as usize]) = ([dx, dy], dh);
-            self.spread.push(at);
-        }
-        // 只是零头变了的没重排过：连同祖先记作要摆，place 才不会整棵跳过
-        for at in self.spread.iter().copied().chain(was.iter().map(|w| w.0)) {
+        // 新旧两批都要连同祖先重摆。只变了零头的行可能命中布局缓存。
+        for at in self.spread.iter().copied().chain(self.gaps.iter().map(|g| g.0)) {
             let mut i = self.row_of.get(at as usize).copied().unwrap_or(u32::MAX);
             while i != u32::MAX && !std::mem::replace(&mut self.s.touched[self.slot[i as usize] as usize], true) {
                 i = self.cur.parent[i as usize];
             }
         }
-        // 加高变了的要重算节点（挪了的 place 会管）
-        for k in 0..self.spread.len() {
-            let at = self.spread[k];
-            let old = was.iter().find(|w| w.0 == at).map_or(0.0, |w| w.1);
-            if self.stretch[at as usize] != old {
+        // 按槽直接比较新旧高度，避免每行都在上一帧的列表里查找。
+        // 第二遍排版的标记已清空，借来区分仍在动画中的槽和本帧退出的槽。
+        for k in 0..self.gaps.len() {
+            let (at, [dx, dy, dh]) = self.gaps[k];
+            let i = at as usize;
+            self.recorded[i] = true;
+            self.nudge[i] = [dx, dy];
+            if std::mem::replace(&mut self.stretch[i], dh) != dh {
                 self.due(at);
             }
         }
-        for (at, old) in was {
-            if old != 0.0 && self.stretch[at as usize] == 0.0 {
-                self.due(at);
+        for k in 0..self.spread.len() {
+            let at = self.spread[k];
+            let i = at as usize;
+            if !self.recorded[i] {
+                self.nudge[i] = [0.0; 2];
+                if std::mem::replace(&mut self.stretch[i], 0.0) != 0.0 {
+                    self.due(at);
+                }
             }
+        }
+        self.spread.clear();
+        for &(at, _) in &self.gaps {
+            self.recorded[at as usize] = false;
+            self.spread.push(at);
         }
     }
 
@@ -255,10 +315,11 @@ impl<A: 'static> Engine<A> {
     pub fn settle(&mut self, origin: Point<f64>, moved: Point<f64>, instant: bool) -> bool {
         let shifted = self.origin != (origin, moved);
         self.origin = (origin, moved);
-        if !self.any_l && !shifted {
+        if !self.any_l && !self.need_settle && !shifted {
             self.first = false;
             return false;
         }
+        self.need_settle = false;
         self.spread_ease();
         self.place(shifted);
         self.laid = true;
@@ -270,7 +331,9 @@ impl<A: 'static> Engine<A> {
         self.any_l = false;
         self.first = false;
         // 头一次量到高度的：定下的高度对齐到设备像素，与自然排出来的差着零头，下一帧按定下的再排一遍（同 silky_flat）
-        self.set_heights();
+        if !self.grows.is_empty() {
+            self.set_heights();
+        }
         // 排版动过的行：字可能换了折法
         for k in 0..self.moved.len() {
             let (i, was) = self.moved[k];
@@ -391,7 +454,8 @@ impl<A: 'static> Engine<A> {
 
     /// 高度跟着内容伸缩的：量内容此刻的自然高度，要变就从此刻的高度过渡过去。由里到外
     fn settle_heights(&mut self) {
-        let mut inner: SmallVec<[u32; 4]> = SmallVec::new();
+        // 先序表倒着走，最近的活动行若不在本子树中，更远的也不在。
+        let mut nearest = usize::MAX;
         for k in (0..self.grows.len()).rev() {
             let i = self.grows[k] as usize;
             let at = self.slot[i] as usize;
@@ -416,7 +480,7 @@ impl<A: 'static> Engine<A> {
             let now = self.now;
             let px_dev = 1.0 / self.scale.max(0.01) + 1e-3;
             let was = self.s.live[at].as_ref().and_then(|l| l.grow);
-            let inside = inner.iter().any(|&c| (c as usize) > i && (c as usize) < i + r.len as usize);
+            let inside = nearest < i + r.len as usize;
             let follow = was.is_some_and(|g| g.inner && g.done(now)) && !closed;
             let mut g = match was {
                 _ if follow => Grow::rest(natural),
@@ -436,7 +500,7 @@ impl<A: 'static> Engine<A> {
             };
             g.inner = inside;
             if !g.done(now) || inside {
-                inner.push(i as u32);
+                nearest = i;
             }
             let same = was.is_some_and(|w| w.same(&g));
             if !same {
@@ -474,11 +538,17 @@ impl<A: 'static> Engine<A> {
                 i += self.cur.rows[i].len as usize;
             }
         }
+        if !self.cur.reads.is_empty() && !self.id_row_valid {
+            self.id_row.clear();
+            for (i, r) in self.cur.rows.iter().enumerate() {
+                self.id_row.entry(r.id).or_insert(i as u32);
+            }
+            self.id_row_valid = true;
+        }
         for k in 0..self.cur.reads.len() {
             let (id, was) = self.cur.reads[k];
-            // 读的节点不多，直接找
-            let Some(i) = self.cur.rows.iter().position(|r| r.id == id) else { continue };
-            let o = self.s.out[self.slot[i] as usize].size();
+            let Some(&i) = self.id_row.get(&id) else { continue };
+            let o = self.s.out[self.slot[i as usize] as usize].size();
             let now = [o.width, o.height];
             if (now[0] - was[0]).abs() > 0.5 || (now[1] - was[1]).abs() > 0.5 {
                 self.mem.size.insert(id, now);

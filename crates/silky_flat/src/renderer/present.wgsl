@@ -6,7 +6,7 @@
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
 // 只重画一块时先把那一块刷成的底色（见 damage.rs）
-@group(0) @binding(1) var<uniform> clear: vec4<f32>;
+@group(0) @binding(1) var<uniform> clear: array<vec4<f32>, 8>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -29,7 +29,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return dither(pos.xy, textureLoad(scene, vec2<i32>(pos.xy), 0));
 }
 
+struct Wipe {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vs_wipe(@builtin(vertex_index) i: u32, @builtin(instance_index) slot: u32) -> Wipe {
+    let unit = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
+    return Wipe(vec4<f32>(unit * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), clear[slot]);
+}
+
 @fragment
-fn fs_wipe() -> @location(0) vec4<f32> {
-    return clear;
+fn fs_wipe(v: Wipe) -> @location(0) vec4<f32> {
+    return v.color;
 }

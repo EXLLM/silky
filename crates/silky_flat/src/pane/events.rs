@@ -33,11 +33,12 @@ impl PaneEvents for Handler {
 
     fn resize(&mut self, size: Size<Px>, scale: f32) {
         self.with(|w, _| {
-            w.viewport = Size::new(size.width / w.zoom, size.height / w.zoom);
-            w.scale = scale * w.zoom;
-            if let Some(r) = w.renderer.as_mut() {
-                r.resize(w.platform.device_size());
-            }
+            let viewport = Size::new(size.width / w.zoom, size.height / w.zoom);
+            let scale = scale * w.zoom;
+            let configured = w.renderer.as_mut().is_some_and(|r| r.resize(w.platform.device_size()));
+            if !configured && w.viewport == viewport && w.scale == scale { return; }
+            w.viewport = viewport;
+            w.scale = scale;
             w.pacing = AheadPacing::new();
             w.redraw_all();
         });
@@ -45,6 +46,7 @@ impl PaneEvents for Handler {
 
     fn active(&mut self, active: bool) {
         self.with(|w, _| {
+            if w.active == active { return; }
             w.active = active;
             w.redraw_all();
         });
@@ -79,6 +81,7 @@ impl PaneEvents for Handler {
 
     fn insets(&mut self, insets: Insets<Px>) {
         self.with(|w, _| {
+            if w.insets == insets { return; }
             w.insets = insets;
             w.redraw_all();
         });
@@ -168,14 +171,16 @@ impl Pane {
             RawInput::PointerLeave(_) => self.pointer = Point::new(Px(-1.0e4), Px(-1.0e4)),
             _ => {}
         }
-        if event.at().is_some() {
+        let landed = if matches!(event, RawInput::PointerDown(_)) {
+            self.land_live(rt)
+        } else {
+            false
+        };
+        if event.at().is_some() && !landed {
             // 悬停样式跟着变：只重画问过的表
             if self.rehover() {
                 self.request_update();
             }
-        }
-        if matches!(event, RawInput::PointerDown(_)) {
-            self.land_live(rt);
         }
         self.focus_held = false;
         let mut handled = self.with_root(|root, pane| root.event(&event, pane, rt)).unwrap_or(false);
@@ -194,10 +199,10 @@ impl Pane {
 
     /// 按下之前，让正在滚动的内容就地落下：画它们的表按此刻的位置重画一遍（不呈现）。监听里常按画的时候记下的位置算
     /// 点在第几行、哪个字上，层挪开之后那些位置都差着一截
-    pub(super) fn land_live(&mut self, rt: &mut Rt) {
+    pub(super) fn land_live(&mut self, rt: &mut Rt) -> bool {
         let owners = self.motion.displaced(self.scale);
         if owners.is_empty() || self.drawing || self.renderer.is_none() {
-            return;
+            return false;
         }
         for id in owners {
             self.dirty_owner(id);
@@ -208,6 +213,7 @@ impl Pane {
         self.uploaded = false;
         self.landed = true;
         self.platform.request_frame();
+        true
     }
 }
 
@@ -233,5 +239,8 @@ impl ImeTarget for Zoomed<'_> {
     }
     fn apply(&mut self, edit: ImeEdit<'_>) {
         self.h.apply(edit)
+    }
+    fn text_key(&mut self) -> Option<(u64, u64, bool)> {
+        self.h.text_key()
     }
 }

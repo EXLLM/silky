@@ -32,7 +32,24 @@ impl Scroll {
                 if same_motion(old) && ordered_smooth == smooth => path,
             old => {
                 let x = self.pos - edge.at(from) as f32;
-                let v = self.vel - speed;
+                // 边界连续但斜率变了：屏幕速度 = 边界速度 + rubber′ · 相对速度。
+                // 先在屏幕空间接住旧轨迹，再换到新边界的相对坐标。
+                let (v, acc) = match old {
+                    Some((prev, path)) if (prev.at(from) - edge.at(from)).abs() < 1e-5 => {
+                        let (_, k) = to_screen(x, dir);
+                        let (sv, sa) = match path {
+                            Bounce::Return { spring, .. } => (spring.velocity(from), spring.accel(from)),
+                            Bounce::Outward { spring, .. } => {
+                                let u = spring.velocity(from);
+                                // (f(x))″ = f′·x″ + f″·x′²，外冲在原点取越界一侧的导数。
+                                let curvature = -2.0 * dir * k / (RUBBER_CAP + x.abs());
+                                (k * u, k * spring.accel(from) + curvature * u * u)
+                            }
+                        };
+                        ((sv + (prev.speed - edge.speed) as f32) / k, Some(sa))
+                    }
+                    _ => (self.vel - speed, None),
+                };
                 if x * dir >= 0.0 && v * dir > 0.0 {
                     let (w, z) = outward_params(x.abs(), v.abs());
                     let mut spring = Spring::rest(0.0, w, Damping::Fixed(z), 0.001);
@@ -40,10 +57,6 @@ impl Scroll {
                     let peak = from + f64::from(peak_time(x, v, w, z).unwrap_or(0.0));
                     Bounce::Outward { spring, peak }
                 } else {
-                    let acc = match old {
-                        Some((_, Bounce::Return { spring, .. })) => Some(spring.accel(from)),
-                        _ => None,
-                    };
                     self.return_bounce(x, v, acc, from, dir, smooth)
                 }
             }
@@ -125,4 +138,32 @@ impl Scroll {
     /// 绘制用的偏移：对齐到设备像素。字形竖直方向只按整像素绘制，内容不整体按整像素移动的话，
     /// 字和气泡、卡片的边各取各的整，滚动途中字在框里一颤一颤的
     #[inline] pub(crate) fn offset_snapped(&self) -> f32 { self.align(self.offset_px()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_edge_preserves_screen_motion_on_handoff() {
+        let mut scroll = Scroll::new();
+        scroll.begin_bounce(false);
+        let mut outward = Spring::rest(0.0, 5.0, Damping::Fixed(2.8), 0.001);
+        outward.launch(20.0, 20.0, 0.0, 0.0);
+        scroll.pos = 120.0;
+        scroll.vel = 20.0;
+        scroll.bounce_path = Some((Edge::fixed(100.0), Bounce::Outward { spring: outward, peak: 0.02 }));
+        // 边界从静止改为每秒 20px，追上仍在向外走的内容，再次变速时已在折返。
+        for speed in [20.0, 24.0] {
+            scroll.step_bounce(0.0, 0.0, Edge { intercept: 100.0, speed });
+            let Some((_, Bounce::Return { spring, smooth })) = scroll.bounce_path else { panic!("应当折返") };
+            let (x, v, a) = spring.sample(0.0);
+            assert!((x - 16.0).abs() < 1e-5);
+            assert!((v + speed - 12.8).abs() < 1e-4);
+            if smooth {
+                // rubber′(20) = 0.64，rubber″(20) = −0.0128。
+                assert!((a - (0.64 * -1060.0 - 0.0128 * 400.0)).abs() < 0.001);
+            }
+        }
+    }
 }

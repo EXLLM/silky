@@ -152,14 +152,12 @@ impl SettingsPanel {
     }
 
     pub(in crate::view) fn update_style(who: Who, f: impl FnOnce(&mut BoxStyle), store: &mut Store) {
-        store.update_settings(|st| f(style_mut(st, who)));
+        store.update_section(|st| style_mut(st, who), f);
     }
 
-    fn drag_channel(&mut self, who: Who, c: Channel, d: Drag, store: &mut Store) {
+    fn drag_channel(&mut self, who: Who, c: Channel, d: Drag, store: &mut Store, fx: &Fx<World>) {
         self.box_ui.drag = (d.phase != DragPhase::End).then_some((who, c));
-        if d.phase != DragPhase::End {
-            Self::update_style(who, |s| c.set(s, d.at.x.clamp(0.0, 1.0)), store);
-        }
+        World::drag_appearance(store, fx, d.phase, |st| style_mut(st, who), |s| c.set(s, d.at.x.clamp(0.0, 1.0)));
     }
 }
 
@@ -177,7 +175,7 @@ pub(super) fn channel(p: &SettingsPanel, who: Who, c: Channel, style: &BoxStyle,
             paint_track(bar, d.fill, |t| c.sample(&style, t), scale, w);
         });
     };
-    kit.slider(ui, c as u64, &s, groove, move |w, _, d| w.settings.drag_channel(who, c, d, &mut w.store));
+    kit.slider(ui, c as u64, &s, groove, move |w, fx, d| w.settings.drag_channel(who, c, d, &mut w.store, fx));
 }
 
 /// 一种对话框的颜色：一小块预览、四个滑块

@@ -104,8 +104,8 @@ pub(super) fn differ(a: &Engine<()>, b: &Engine<()>) -> Option<String> {
             return Some(format!("第 {i} 行的矩形 {x:?} / {y:?}"));
         }
         let (p, q) = (&la.nodes[a.slot_of(i) as usize], &lb.nodes[b.slot_of(i) as usize]);
-        if p.rect != q.rect || la.shift(p) != lb.shift(q) || la.opacity(p) != lb.opacity(q) || la.clips[p.clip as usize] != lb.clips[q.clip as usize] {
-            return Some(format!("第 {i} 行的节点 {p:?} / {q:?}，裁 {:?} / {:?}，挪 {:?} / {:?}，透 {} / {}", la.clips[p.clip as usize].rect, lb.clips[q.clip as usize].rect, la.shift(p), lb.shift(q), la.opacity(p), lb.opacity(q)));
+        if p.rect != q.rect || la.shift(p) != lb.shift(q) || la.opacity(p) != lb.opacity(q) || la.resolved_clip(p.clip as usize) != lb.resolved_clip(q.clip as usize) {
+            return Some(format!("第 {i} 行的节点 {p:?} / {q:?}，裁 {:?} / {:?}，挪 {:?} / {:?}，透 {} / {}", la.resolved_clip(p.clip as usize).rect, lb.resolved_clip(q.clip as usize).rect, la.shift(p), lb.shift(q), la.opacity(p), lb.opacity(q)));
         }
     }
     let row = |e: &Engine<()>| {

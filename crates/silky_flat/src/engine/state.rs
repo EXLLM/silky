@@ -160,6 +160,7 @@ pub(crate) struct Cut {
 }
 
 /// 画的时候的一段：平表的一段图元，或要另外画的一行（自定义绘制、内嵌的平表、逐帧画的字）
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Piece {
     Insts(std::ops::Range<u32>),
     Draw(u32),
@@ -253,7 +254,7 @@ impl Chase {
 }
 
 /// 一条移动亮条：此刻在哪（相对栏的左上角）、多大、多圆、多亮
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Bar {
     pub(super) rect: [Chase; 5],
     pub(super) vis: Chase,
@@ -287,6 +288,48 @@ pub(super) struct Bar {
     pub(super) slide: Slide,
     /// 抽屉途中整条画多高（设备像素）
     pub(super) full: f32,
+    /// 交接时从上一条此刻的投影过渡到领头的样式。
+    pub(super) shadow: Option<Rc<BarShadowTurn>>,
+}
+
+pub(super) struct BarShadowTurn {
+    pub(super) from: SmallVec<[FlatPaint; 2]>,
+    pub(super) start: f64,
+}
+
+impl BarShadowTurn {
+    const SECS: f64 = 0.36;
+
+    pub(super) fn done(&self, now: f64) -> bool {
+        now >= self.start + Self::SECS
+    }
+
+    pub(super) fn paint(&self, index: usize, to: Option<FlatPaint>, now: f64) -> Option<FlatPaint> {
+        if self.done(now) {
+            return to;
+        }
+        let from = self.from.get(index).copied();
+        let clear = |mut p: FlatPaint| {
+            p.fill[3] = 0.0;
+            p
+        };
+        let (a, b) = (from.or_else(|| to.map(clear))?, to.or_else(|| from.map(clear))?);
+        if now <= self.start {
+            return Some(a);
+        }
+        let t = crate::rise::smootherstep(((now - self.start) / Self::SECS) as f32);
+        let lerp = |x: f32, y: f32| x + (y - x) * t;
+        let alpha = lerp(a.fill[3], b.fill[3]);
+        let rgb = |i| {
+            if alpha > 0.0 { lerp(a.fill[i] * a.fill[3], b.fill[i] * b.fill[3]) / alpha } else { 0.0 }
+        };
+        Some(FlatPaint {
+            fill: [rgb(0), rgb(1), rgb(2), alpha],
+            fill2: std::array::from_fn(|i| lerp(a.fill2[i], b.fill2[i])),
+            border: [lerp(a.border[0], b.border[0]), 0.0, 0.0, 0.0],
+            ..b
+        })
+    }
 }
 
 /// 抽屉式出现、离开（见 Bar::slide）。高变的那一段（rect 的位置、高）是露出来的窗口，条本身不压扁（玻璃的条压扁了整条都在倒角里，一闪一闪地亮）：
@@ -304,8 +347,24 @@ impl Bar {
     /// 退场底边不动、往下滑出去
     pub(super) const DRAWER: usize = 3;
 
+    pub(super) fn presence(&self, now: f64, soft: bool) -> f32 {
+        let alpha = self.vis.value(now, BAR_VIS, EPS_VIS).clamp(0.0, 1.0);
+        if !soft {
+            return alpha;
+        }
+        let shown = if self.slide == Slide::Off {
+            alpha
+        } else {
+            let full = self.full.max(self.rect[Self::DRAWER].to);
+            let height = self.rect[Self::DRAWER].value(now, BAR_OMEGA, EPS_PX);
+            alpha * height / full.max(f32::EPSILON)
+        };
+        crate::rise::smootherstep(shown).clamp(0.0, 1.0)
+    }
+
     pub(super) fn moving(&self, now: f64) -> bool {
         self.press.is_some()
+            || self.shadow.as_ref().is_some_and(|s| !s.done(now))
             || now < self.hold
             || !self.vis.done(now, BAR_VIS, EPS_VIS)
             || self.rect.iter().any(|c| !c.done(now, BAR_OMEGA, EPS_PX))
@@ -343,6 +402,7 @@ impl Bar {
         self.vis.snap(0.0);
         self.rect[Self::DRAWER].snap(0.0);
         self.slide = Slide::Off;
+        self.shadow = None;
     }
     /// 此刻的左边与横向速度：撞墙途中按回弹算
     pub(super) fn left(&self, now: f64) -> (f32, f32) {
@@ -415,12 +475,6 @@ pub(super) const SWEEP_SPEED: f32 = 700.0;
 pub(super) const SWEEP_MAX: f32 = 0.9;
 /// 触屏：没有悬停
 pub(super) const TOUCH: bool = cfg!(any(target_os = "android", target_os = "ios"));
-/// 点选回弹：先用 BOUNCE_IN 秒缩到 1 − BOUNCE_DEPTH，再按欠阻尼弹簧弹回
-pub(super) const BOUNCE_IN: f32 = 0.1;
-pub(super) const BOUNCE_DEPTH: f32 = 0.08;
-pub(super) const BOUNCE_OMEGA: f32 = 20.0;
-pub(super) const BOUNCE_ZETA: f32 = 0.4;
-
 pub(super) fn smoother(k: f32) -> f32 {
     k * k * k * (k * (k * 6.0 - 15.0) + 10.0)
 }
@@ -428,20 +482,6 @@ pub(super) fn smoother(k: f32) -> f32 {
 /// 隔 d 行的影响：正对为 1，隔一行以上为 0
 pub(super) fn near(d: f32) -> f32 {
     if d.abs() < 1.0 { smoother(1.0 - d.abs()) } else { 0.0 }
-}
-
-pub(super) fn bounce(t: f32) -> Option<f32> {
-    if t < BOUNCE_IN {
-        return Some(1.0 - BOUNCE_DEPTH * smoother((t.max(0.0) / BOUNCE_IN).min(1.0)));
-    }
-    let t = t - BOUNCE_IN;
-    let wd = BOUNCE_OMEGA * (1.0 - BOUNCE_ZETA * BOUNCE_ZETA).sqrt();
-    let env = (-BOUNCE_ZETA * BOUNCE_OMEGA * t).exp();
-    if env < 0.02 {
-        return None;
-    }
-    let (s, c) = (wd * t).sin_cos();
-    Some(1.0 - BOUNCE_DEPTH * env * (c + BOUNCE_ZETA * BOUNCE_OMEGA / wd * s))
 }
 
 /// 滚动区域里条目的入场走到哪了
@@ -476,6 +516,14 @@ pub(super) const SCROLL_EPS: f32 = 0.05;
 /// 图标的来源：编号与大小（逻辑像素）给出路径（原点在左上角）
 pub type Icons = fn(u32, f32) -> Path;
 
+/// 改文字只失效尺寸。布局规则、子项结构或测量依赖改变时才需要重编计划。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LayoutDirty {
+    Clean,
+    Measure,
+    Recompile,
+}
+
 pub struct Engine<A: 'static> {
     pub(super) cur: Frame<A>,
     pub(super) prev: Frame<A>,
@@ -483,14 +531,17 @@ pub struct Engine<A: 'static> {
     pub(super) prev_slot: Vec<u32>,
     /// 槽 → 行（没有的是 u32::MAX）
     pub(super) row_of: Vec<u32>,
-    pub(super) ldirty: Vec<bool>,
+    pub(super) id_row: FastMap<u64, u32>,
+    pub(super) id_row_valid: bool,
+    pub(super) ldirty: Vec<LayoutDirty>,
     /// 按内容定高的内嵌界面：哪个节点、上次按多宽量的、多大、没对齐到像素的多大
-    pub(super) fitted: Vec<(u64, Option<f32>, Size<f32>, Size<f32>)>,
+    pub(super) fitted: FastMap<u64, (Option<f32>, Size<f32>, Size<f32>)>,
     /// 有内嵌的界面正在伸缩（上次按对齐的排时量到的）
     pub(super) fit_ease: bool,
     /// 伸缩途中整块没对齐到像素的大小（见 unsnapped）
     pub(super) exact_root: Option<Size<f32>>,
     pub(super) any_l: bool,
+    pub(super) need_settle: bool,
     /// 行的增删、换序：图元要重新接起来
     pub(super) relist: bool,
     /// 有图元要重发
@@ -508,7 +559,11 @@ pub struct Engine<A: 'static> {
     pub(super) turned: Vec<(u32, Look)>,
     pub(super) moved: Vec<(u32, Rect<f32>)>,
     pub(super) ghosts: Vec<Ghost>,
+    pub(super) ghost_index: std::collections::BTreeSet<(u64, usize)>,
+    pub(super) pulse_visible: bool,
+    pub(super) labels: Vec<u32>,
     pub(super) live: Vec<u32>,
+    pub(super) ticking: Vec<u32>,
     pub(super) bars: FastMap<u32, Bar>,
     /// 有图标、有特别画法、有伸缩高度、有亮条的行
     pub(super) icons: Vec<u32>,
@@ -518,13 +573,20 @@ pub struct Engine<A: 'static> {
     pub(super) ease: Vec<(u32, f32)>,
     /// 按没对齐的高度排与按对齐的排差出来的（槽、横竖挪了多少、高了多少，见 solve）
     pub(super) gaps: Vec<(u32, [f32; 3])>,
+    /// 第二遍排版中已经记过原始矩形的槽，算出差值后复位。
+    pub(super) recorded: Vec<bool>,
     /// 差的补到画面上：挪多少、加高多少（按槽）；补过的槽
     pub(super) nudge: Vec<[f32; 2]>,
     /// 连同祖先一共补了多少（按槽）：自己画的东西按它连续地走（见 part）
     pub(super) drift: Vec<[f32; 2]>,
     pub(super) stretch: Vec<f32>,
     pub(super) spread: Vec<u32>,
+    pub(super) panels: Vec<bool>,
+    pub(super) owner: Vec<u32>,
+    pub(super) reveal_end: Vec<usize>,
     pub(super) bar_rows: Vec<u32>,
+    /// 给相互交接的实色条预留足够的投影图元，允许有影和无影的条互相交接。
+    pub(super) linked_shadows: usize,
     /// 跟着灰条染色的字
     pub(super) tints: Vec<u32>,
     /// 滚动的区域；会入场的条目（哪一行、在哪个滚动区域里），按行看是不是条目
@@ -536,8 +598,9 @@ pub struct Engine<A: 'static> {
     /// 滚到了没建出来的行，要重写
     pub(super) uncovered: bool,
     pub(super) icon_of: Icons,
-    pub(super) icon_cache: FastMap<(u32, u32), (Path, u64)>,
+    pub(super) icon_cache: FastMap<(u32, u32, u32), (Path, u64)>,
     pub(super) blurred: Vec<u32>,
+    pub(super) worded_rows: Vec<u32>,
     /// 有会糊着走的（样式写 blurs）、此刻糊着的（样式写 hazy）
     pub(super) blurs: bool,
     pub(super) hazes: bool,
@@ -605,11 +668,14 @@ impl<A: 'static> Engine<A> {
             slot: Vec::new(),
             prev_slot: Vec::new(),
             row_of: Vec::new(),
-            fitted: Vec::new(),
+            id_row: FastMap::default(),
+            id_row_valid: false,
+            fitted: FastMap::default(),
             fit_ease: false,
             exact_root: None,
             ldirty: Vec::new(),
             any_l: false,
+            need_settle: false,
             relist: false,
             any_p: false,
             run: (i64::MIN, 0),
@@ -624,18 +690,27 @@ impl<A: 'static> Engine<A> {
             turned: Vec::new(),
             moved: Vec::new(),
             ghosts: Vec::new(),
+            ghost_index: Default::default(),
+            pulse_visible: false,
+            labels: Vec::new(),
             live: Vec::new(),
+            ticking: Vec::new(),
             bars: FastMap::default(),
             icons: Vec::new(),
             special: Vec::new(),
             grows: Vec::new(),
             ease: Vec::new(),
             gaps: Vec::new(),
+            recorded: Vec::new(),
             nudge: Vec::new(),
             drift: Vec::new(),
             stretch: Vec::new(),
             spread: Vec::new(),
+            panels: Vec::new(),
+            owner: Vec::new(),
+            reveal_end: Vec::new(),
             bar_rows: Vec::new(),
+            linked_shadows: 0,
             tints: Vec::new(),
             scroll_rows: Vec::new(),
             reveal_rows: Vec::new(),
@@ -646,6 +721,7 @@ impl<A: 'static> Engine<A> {
             icon_of: |_, _| Sketch::new().fill(FillRule::EvenOdd).unwrap_or_else(|_| unreachable!("空的路径")),
             icon_cache: FastMap::default(),
             blurred: Vec::new(),
+            worded_rows: Vec::new(),
             blurs: false,
             hazes: false,
             proses: Vec::new(),
@@ -759,7 +835,7 @@ impl<A: 'static> Engine<A> {
                 self.s.forget_layout(at);
             }
             (self.any_l, self.any_p) = (true, true);
-            self.ldirty.iter_mut().for_each(|v| *v = true);
+            self.ldirty.fill(LayoutDirty::Measure);
         }
     }
 
@@ -772,7 +848,8 @@ impl<A: 'static> Engine<A> {
         if (self.scale, self.phased) == (scale, phased) {
             return;
         }
-        if self.scale != scale {
+        let rescaled = self.scale != scale;
+        if rescaled {
             let (k, now) = (scale / self.scale, self.now);
             if k.is_finite() && k > 0.0 {
                 self.bars.values_mut().for_each(|b| b.rescale(k, now));
@@ -788,7 +865,9 @@ impl<A: 'static> Engine<A> {
         }
         self.phased = phased;
         self.generation = u64::MAX;
-        self.repaint_all();
+        if rescaled {
+            self.repaint_all();
+        }
     }
 
     /// 缩放途中字形怎么取（见 GlyphZoom）：变了就整个重发字
@@ -798,7 +877,6 @@ impl<A: 'static> Engine<A> {
             self.glyph_zoom = g;
             self.snapped_from(was);
             self.generation = u64::MAX;
-            self.repaint_all();
         }
     }
 
@@ -852,6 +930,28 @@ impl<A: 'static> Engine<A> {
             self.s.stale.iter_mut().for_each(|v| *v = true);
             self.any_p = true;
         }
+    }
+
+    pub(crate) fn needs_place(&self) -> bool {
+        self.any_l
+            || self.any_p
+            || self.relist
+            || self.all_due
+            || self.need_settle
+            || !self.dues.is_empty()
+            || !self.strayed.is_empty()
+            || self.bars_due
+            || self.paths_due
+            || self.uncovered
+            || self.moving()
+    }
+
+    pub(crate) fn hover_due(&self) -> bool {
+        self.hover_due
+    }
+
+    pub(crate) fn has_cues(&self) -> bool {
+        !self.cur.cues.is_empty()
     }
 }
 

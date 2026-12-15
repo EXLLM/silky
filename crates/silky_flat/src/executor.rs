@@ -79,7 +79,9 @@ impl LocalExecutor {
     /// 跑完此刻排着的任务（以及它们运行中新排进来的，至多跑一定时间，免得饿死事件处理）。
     /// 只能在不持有 Rt 借用时调用
     pub(crate) fn run_pending(&self) {
-        self.queue.woken.store(false, Ordering::Release);
+        if !self.queue.woken.load(Ordering::Acquire) || !self.queue.woken.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let deadline = crate::frame_clock::wall_now() + Duration::from_millis(8);
         loop {
             let next = self.queue.runnables.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
@@ -195,12 +197,14 @@ impl Ord for TimerEntry {
 #[derive(Default)]
 struct TimerState {
     fired: AtomicBool,
+    cancelled: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
 
 struct TimerWheel {
     heap: Mutex<BinaryHeap<TimerEntry>>,
     changed: Condvar,
+    cancelled: std::sync::atomic::AtomicUsize,
 }
 
 /// Windows 上条件变量的超时按系统时钟一跳 15.6 ms 计：要等 32 ms 的定时器 47 ms 才醒，隔着定时器重放的帧
@@ -215,18 +219,40 @@ const COARSE_WAIT: Duration = Duration::ZERO;
 fn wheel() -> &'static TimerWheel {
     static WHEEL: OnceLock<&'static TimerWheel> = OnceLock::new();
     WHEEL.get_or_init(|| {
-        let w: &'static TimerWheel = Box::leak(Box::new(TimerWheel { heap: Mutex::new(BinaryHeap::new()), changed: Condvar::new() }));
+        let w: &'static TimerWheel = Box::leak(Box::new(TimerWheel {
+            heap: Mutex::new(BinaryHeap::new()),
+            changed: Condvar::new(),
+            cancelled: std::sync::atomic::AtomicUsize::new(0),
+        }));
         let _ = thread::Builder::new().name("silky_timer".into()).spawn(move || {
             let mut heap = w.heap.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ready: Vec<Waker> = Vec::new();
             loop {
                 let now = Instant::now();
-                while heap.peek().is_some_and(|e| e.at <= now) {
+                while heap.peek().is_some_and(|e| e.at <= now || e.state.cancelled.load(Ordering::Acquire)) {
                     let e = heap.pop().expect("peeked");
+                    if e.state.cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
                     e.state.fired.store(true, Ordering::Release);
-                    let waker = e.state.waker.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    if let Some(waker) = waker {
+                    if let Some(waker) = e.state.waker.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        ready.push(waker);
+                    }
+                }
+                if !ready.is_empty() {
+                    drop(heap);
+                    for waker in ready.drain(..) {
                         waker.wake();
                     }
+                    heap = w.heap.lock().unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                if heap.len() > 64 && w.cancelled.load(Ordering::Relaxed) >= 32 {
+                    w.cancelled.store(0, Ordering::Relaxed);
+                    heap.retain(|e| !e.state.cancelled.load(Ordering::Acquire));
+                }
+                while heap.peek().is_some_and(|e| e.state.cancelled.load(Ordering::Acquire)) {
+                    heap.pop();
                 }
                 heap = match heap.peek().map(|e| e.at.saturating_duration_since(now)) {
                     // 睡的这一小会儿里新登记的更早的定时器要等它睡完（晚不过 COARSE_WAIT，原来按一跳 15.6 ms 计时也差不多），醒来后照常把到期的都放掉
@@ -249,11 +275,12 @@ pub struct Timer {
     state: Arc<TimerState>,
     at: Instant,
     registered: bool,
+    in_wheel: bool,
 }
 
 impl Timer {
     pub fn at(at: Instant) -> Self {
-        Self { state: Arc::new(TimerState::default()), at, registered: false }
+        Self { state: Arc::new(TimerState::default()), at, registered: false, in_wheel: false }
     }
     pub fn after(d: Duration) -> Self {
         Self::at(crate::frame_clock::wall_now() + d)
@@ -282,6 +309,7 @@ impl Future for Timer {
                 });
                 return Poll::Pending;
             }
+            self.in_wheel = true;
             let w = wheel();
             w.heap.lock().unwrap_or_else(PoisonError::into_inner).push(TimerEntry { at: self.at, state: self.state.clone() });
             w.changed.notify_one();
@@ -291,6 +319,18 @@ impl Future for Timer {
             return Poll::Ready(());
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if self.registered && !self.state.fired.load(Ordering::Acquire) {
+            self.state.cancelled.store(true, Ordering::Release);
+            *self.state.waker.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            if self.in_wheel {
+                wheel().cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 

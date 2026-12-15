@@ -170,8 +170,10 @@ impl Typesetter {
                 fs,
                 fonts: Vec::new(),
                 by_face: HashMap::new(),
+                default_attrs: HashMap::new(),
                 resolved: Default::default(),
                 ui_family,
+                cjk_default: None,
                 cjk_family,
                 cjk_fonts: HashMap::new(),
                 reserve,
@@ -229,12 +231,16 @@ impl Typesetter {
     pub fn line_shape(&self, text: &str, font_size: Px, runs: &[RunStyle]) -> Arc<LineShape> {
         let mut st = self.state.lock();
         let fruns: SmallVec<[(usize, FontId); 4]> = runs.iter().map(|r| (r.len, st.resolve(&r.font))).collect();
-        st.line_shape(&Str::from(text.to_owned()), font_size, &fruns)
+        st.line_shape(text, font_size, &fruns)
     }
 
     /// 排成一行（换行符当空格）有多宽
     pub fn width_of(&self, text: &str, font_size: Px, run: RunStyle) -> Px {
-        self.line_shape(&text.replace('\n', " "), font_size, std::slice::from_ref(&run)).width
+        if text.contains('\n') {
+            self.line_shape(&text.replace('\n', " "), font_size, std::slice::from_ref(&run)).width
+        } else {
+            self.line_shape(text, font_size, std::slice::from_ref(&run)).width
+        }
     }
 
     /// 按换行符分段整形，再按 fold 折行

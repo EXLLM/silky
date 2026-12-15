@@ -29,6 +29,7 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Ve
 /// 放不下时换一块大的：已经写的留在旧缓冲里（这一帧录好的绑定还指着它），每个偏移都读得回自己写的东西
 #[test]
 fn uniforms_outgrow_the_buffer_without_losing_anything() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let mut uniforms = FrameUniforms::new(&device, &queue);
     let align = device.limits().min_uniform_buffer_offset_alignment;
@@ -54,6 +55,7 @@ fn uniforms_outgrow_the_buffer_without_losing_anything() {
 /// 又宽又矮、又窄又高的尺寸轮流要：各留各的，不互相顶掉。只留一张的话这两种尺寸每帧都要把贴图重建一遍
 #[test]
 fn alternating_sizes_stop_rebuilding_after_the_first_round() {
+    let _gpu = crate::check::gpu();
     let Some((device, _)) = device() else { return };
     let mut made = 0;
     let mut slots = ScratchTextures::<2>::default();
@@ -88,6 +90,7 @@ fn alternating_sizes_stop_rebuilding_after_the_first_round() {
 /// 一次写的几份在同一块缓冲里连续排开（玻璃的几个切片用同一个绑定组）
 #[test]
 fn values_pushed_together_stay_in_one_buffer() {
+    let _gpu = crate::check::gpu();
     let Some((device, queue)) = device() else { return };
     let mut uniforms = FrameUniforms::new(&device, &queue);
     uniforms.push(&[Block([9; 64]); 100]);

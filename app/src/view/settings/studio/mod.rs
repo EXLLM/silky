@@ -245,7 +245,7 @@ fn single(text: &str) -> Edit {
 
 impl Studio {
     pub(crate) fn new(ui_family: Str, backend: Rc<Backend>, store: &Store, fx: &mut Fx<World>) -> Self {
-        let flat = widgets::page(ui_family, pages::view, fx.typesetter());
+        let flat = widgets::settings_page(ui_family, pages::view, fx.typesetter());
         flat.stepping(step);
         let focus = flat.focus_key();
         let recog = || RecogFields { url: single(""), key: Edit::secret(""), model: single(""), prompt: single("") };
@@ -384,7 +384,7 @@ impl Studio {
 
     pub(crate) fn open(&mut self, tab: Tab, store: &Store, fx: &mut Fx<World>) {
         self.drawer.set_open(true, now());
-        // 隔了一阵没显示：引擎从头排（见 Engine::restart）
+        // 隔了一阵没显示：重置引擎里的动画状态（见 Engine::restart）
         self.flat.restart();
         self.set_tab(tab, store, fx);
     }

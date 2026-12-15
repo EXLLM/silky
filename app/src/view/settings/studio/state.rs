@@ -42,7 +42,7 @@ impl Studio {
 
     /// 输入框换成这一页、这一项的内容
     pub(super) fn load_fields(&mut self, store: &Store) {
-        let s = store.settings.clone();
+        let s = &store.settings;
         let (mut name, mut body, mut keys) = (String::new(), String::new(), String::new());
         match self.tab {
             Tab::Projects => {
@@ -157,7 +157,7 @@ impl Studio {
                     f.put(&s.params.values.get(spec.key).cloned().unwrap_or_default());
                 }
                 self.extra.put(&s.params.extra);
-                self.load_think(&s);
+                self.load_think(s);
             }
             Tab::Summary => {
                 let vals = [
@@ -197,7 +197,7 @@ impl Studio {
                 }
             }
             Tab::Regex | Tab::Usage | Tab::Backup => {
-                (name, body) = super::extra::load(self, &s).unwrap_or_default();
+                (name, body) = super::extra::load(self, s).unwrap_or_default();
             }
         }
         self.name.put(&name);

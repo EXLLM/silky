@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(super) enum AcquireOutcome {
+    Frame(FrameImage),
+    Retry,
+    Parked,
+}
+
 impl Renderer {
     /// 按 config 重新配置交换链
     pub(super) fn configure(&self) {
@@ -10,21 +16,21 @@ impl Renderer {
         }
     }
 
-    /// 这一帧的交换链图像。取不到时（窗口被遮住、尺寸刚变）返回 None，需要的话重新配置
-    pub(super) fn acquire(&mut self) -> Option<FrameImage> {
-        let Some(surface) = &self.surface else { return Some(FrameImage::Offscreen(self.offscreen_texture())) };
+    /// 这一帧的交换链图像。取不到时（窗口被遮住、尺寸刚变）区分可重试与暂挂，需要的话重新配置
+    pub(super) fn acquire(&mut self) -> AcquireOutcome {
+        let Some(surface) = &self.surface else { return AcquireOutcome::Frame(FrameImage::Offscreen(self.offscreen_texture())) };
         match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => Some(FrameImage::Surface(f)),
+            wgpu::CurrentSurfaceTexture::Success(f) => AcquireOutcome::Frame(FrameImage::Surface(f)),
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
                 drop(f);
                 self.configure();
-                None
+                AcquireOutcome::Retry
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.configure();
-                None
+                AcquireOutcome::Retry
             }
-            _ => None,
+            _ => AcquireOutcome::Parked,
         }
     }
 

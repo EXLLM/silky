@@ -1,5 +1,6 @@
 //! 屏保存窗口里每张表的绘制产物、依赖与嵌入位置。窗口负责时钟、平台输入和提交场景。
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -81,6 +82,12 @@ pub(crate) struct KeyLayer<A: 'static> {
     key: Option<KeyAction<A>>,
 }
 
+impl<A: 'static> Clone for KeyLayer<A> {
+    fn clone(&self) -> Self {
+        Self { focus: self.focus, key: self.key.clone() }
+    }
+}
+
 impl<A: 'static> KeyLayer<A> {
     pub(crate) fn focus(id: FocusKey) -> Self {
         Self { focus: Some(id), key: None }
@@ -100,6 +107,15 @@ enum KeyAction<A: 'static> {
     Rule(Rc<Rule<A>>),
 }
 
+impl<A: 'static> Clone for KeyAction<A> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Edit => Self::Edit,
+            Self::Rule(rule) => Self::Rule(rule.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct KeyAt(TickHandle, usize);
 
@@ -115,6 +131,13 @@ struct InputFrame {
 }
 
 impl InputFrame {
+    fn clear_emit(&mut self) {
+        self.paint_order.clear();
+        self.outside.clear();
+        self.key_targets.clear();
+        self.ime = None;
+    }
+
     fn clear(&mut self) {
         self.hit_order.clear();
         self.paint_order.clear();
@@ -144,6 +167,7 @@ struct Mounted<A: 'static> {
     visible: u64,
     depth: u32,
     dirty: bool,
+    wrote: bool,
     hover: bool,
     need_place: bool,
     need_paint: bool,
@@ -151,6 +175,8 @@ struct Mounted<A: 'static> {
     pre_scope: Option<PaintScope>,
     paint_scope: Option<PaintScope>,
     placed: Option<Placed>,
+    last_pieces: SmallVec<[crate::engine::Piece; 8]>,
+    last_paths: bool,
     parent: Option<TickHandle>,
     regions: Vec<HitRegion>,
     input: Option<PaintInput<A>>,
@@ -165,8 +191,8 @@ impl<A: 'static> Mounted<A> {
     fn new(table: TableView<A>, id: TickHandle, depth: u32, parent: Option<TickHandle>) -> Self {
         Self {
             table, out: Surface::new(id), seen: 0,
-            drawn: 0, visible: 0, depth, dirty: true, hover: false, need_place: true, need_paint: true, at: None,
-            pre_scope: None, paint_scope: None, placed: None, parent, regions: Vec::new(), input: None, fits: Vec::new(), placed_children: Vec::new(), painted_children: Vec::new(),
+            drawn: 0, visible: 0, depth, dirty: true, wrote: true, hover: false, need_place: true, need_paint: true, at: None,
+            pre_scope: None, paint_scope: None, placed: None, last_pieces: SmallVec::new(), last_paths: false, parent, regions: Vec::new(), input: None, fits: Vec::new(), placed_children: Vec::new(), painted_children: Vec::new(),
             picture: None,
         }
     }
@@ -192,7 +218,9 @@ struct RootPrepare {
 /// 一个窗口的一组平表。
 pub struct Screen<A: 'static> {
     root: TickHandle,
-    tables: FastMap<u64, Box<Mounted<A>>>,
+    tables: FastMap<u64, Rc<RefCell<Mounted<A>>>>,
+    order: Vec<(u32, u64)>,
+    order_dirty: bool,
     top: Option<RootPrepare>,
     hook: Option<InputHook>,
     input: InputFrame,
@@ -208,8 +236,8 @@ impl<A: 'static> Screen<A> {
         let root = TickHandle::for_surface(2);
         let table = TableView { view: flat };
         let mut tables = FastMap::default();
-        tables.insert(root.number(), Box::new(Mounted::new(table, root, 0, None)));
-        Self { root, tables, top: None, hook: None, input: InputFrame::default(), hovered: SmallVec::new(), held: SmallVec::new(), notified_focus: SmallVec::new(), frame: 0 }
+        tables.insert(root.number(), Rc::new(RefCell::new(Mounted::new(table, root, 0, None))));
+        Self { root, tables, order: Vec::new(), order_dirty: true, top: None, hook: None, input: InputFrame::default(), hovered: SmallVec::new(), held: SmallVec::new(), notified_focus: SmallVec::new(), frame: 0 }
     }
 
     /// 根视图需要在写表前推进应用自己的状态时，在这里登记。世界改过后的下一帧跑；返回 true 是它又改了别的表要读的，各张表照新的写。
@@ -238,12 +266,16 @@ impl<A: 'static> Screen<A> {
 
     fn mount(&mut self, parent: TickHandle, depth: u32, row: u64, table: TableView<A>) -> TickHandle {
         let id = TickHandle::for_surface(crate::mix(crate::mix(parent.number(), row), table.key()).max(3));
-        self.tables.entry(id.number()).or_insert_with(|| Box::new(Mounted::new(table, id, depth, Some(parent))));
+        self.tables.entry(id.number()).or_insert_with(|| {
+            self.order_dirty = true;
+            Rc::new(RefCell::new(Mounted::new(table, id, depth, Some(parent))))
+        });
         id
     }
 
     fn prepare(&mut self, id: TickHandle, full: bool, pane: &mut Pane, app: &mut Rt) {
-        let node = self.tables.get_mut(&id.number()).expect("已挂上平表");
+        let node_rc = self.tables[&id.number()].clone();
+        let node = &mut *node_rc.borrow_mut();
         let _time = crate::profile::span(Some(node.table.profile_tag()), crate::profile::Pass::Prepare);
         let tick = pane.take_surface_tick(id);
         let changed = node.changed();
@@ -259,47 +291,62 @@ impl<A: 'static> Screen<A> {
         if wrote {
             node.seen = crate::run::epoch();
         }
+        let need_place = wrote || full || node.dirty || changed || node.table.needs_place();
         node.drawn = self.frame;
+        node.wrote |= wrote || full || node.dirty || changed;
         node.dirty = false;
-        node.need_place = true;
+        node.need_place |= need_place;
     }
 
-    fn place(&mut self, id: TickHandle, outer: Placement, pane: &mut Pane, app: &mut Rt) {
+    fn place(&mut self, id: TickHandle, outer: Placement, pane: &mut Pane, app: &mut Rt, placed_any: &mut bool) {
         self.prepare(id, false, pane, app);
-        let mut node = self.tables.remove(&id.number()).expect("已挂上平表");
+        let node_rc = self.tables[&id.number()].clone();
+        let node = &mut *node_rc.borrow_mut();
         node.visible = self.frame;
         node.hover = false;
         let scope = pane.paint_scope();
-        if node.need_place || node.at != Some(outer) || node.pre_scope.as_ref() != Some(&scope) {
+        let layout_changed = node.at != Some(outer) || node.pre_scope.as_ref() != Some(&scope);
+        if node.need_place || layout_changed {
+            *placed_any = true;
             let _time = crate::profile::span(Some(node.table.profile_tag()), crate::profile::Pass::Place);
             let at = node.table.placement(outer);
             let mut children = Children::new(self, id, node.depth);
             children.regions = std::mem::take(&mut node.regions);
             children.regions.clear();
             let placed = pane.record_surface(&mut node.out, Recording::Place, false, |pane| node.table.place(at, &mut children, pane, app));
+            let (pieces, paths, dynamic) = node.table.paint_state();
+            let same_place = !node.wrote
+                && !layout_changed
+                && !dynamic
+                && node.placed.as_ref().is_some_and(|prev| prev.same_layout(&placed))
+                && node.last_pieces == pieces
+                && node.last_paths == paths;
             node.fits = children.fits;
             node.placed_children = children.links;
             node.regions = children.regions;
             node.placed = Some(placed);
+            node.last_pieces = pieces;
+            node.last_paths = paths;
+            node.wrote = false;
             node.need_place = false;
-            node.need_paint = true;
+            node.need_paint |= !same_place;
             node.pre_scope = Some(scope);
             node.at = Some(outer);
         } else {
             for &fit in &node.fits {
-                self.tables.get_mut(&fit.number()).expect("已挂上平表").visible = self.frame;
+                self.tables[&fit.number()].borrow_mut().visible = self.frame;
             }
             for child in &node.placed_children {
                 pane.in_paint_scope(&child.scope, |pane| {
-                    self.place(child.id, child.at.expect("已摆放的平表"), pane, app);
+                    self.place(child.id, child.at.expect("已摆放的平表"), pane, app, placed_any);
                 });
             }
         }
-        self.tables.insert(id.number(), node);
     }
 
     fn paint(&mut self, id: TickHandle, pane: &mut Pane, app: &mut Rt) {
-        let mut node = self.tables.remove(&id.number()).expect("已摆放的平表");
+        let node_rc = self.tables[&id.number()].clone();
+        let node = &mut *node_rc.borrow_mut();
         let scope = pane.paint_scope();
         if node.need_paint || node.paint_scope.as_ref() != Some(&scope) {
             let _time = crate::profile::span(Some(node.table.profile_tag()), crate::profile::Pass::Paint);
@@ -307,7 +354,7 @@ impl<A: 'static> Screen<A> {
             let hovered = self.hovered.contains(&id);
             let mut children = Children::new(self, id, node.depth);
             let input = pane.record_surface(&mut node.out, Recording::Paint, false, |pane| {
-                node.table.paint(node.placed.as_ref().expect("已摆放的平表"), replace, hovered, &mut children, pane, app)
+                node.table.paint(node.placed.as_ref().expect("已摆放的平表"), &node.last_pieces, replace, hovered, &mut children, pane, app)
             });
             node.input = Some(input);
             node.painted_children = children.links;
@@ -318,11 +365,10 @@ impl<A: 'static> Screen<A> {
                 pane.in_paint_scope(&child.scope, |pane| self.paint(child.id, pane, app));
             }
         }
-        self.tables.insert(id.number(), node);
     }
 
     fn hits(&self, id: TickHandle, input: &mut InputFrame) {
-        let node = &self.tables[&id.number()];
+        let node = self.tables[&id.number()].borrow();
         let mut from = 0;
         for child in &node.placed_children {
             if from < child.regions {
@@ -337,7 +383,7 @@ impl<A: 'static> Screen<A> {
     }
 
     fn emit(&self, id: TickHandle, out: &mut WindowFrame, input: &mut InputFrame) {
-        let node = &self.tables[&id.number()];
+        let node = self.tables[&id.number()].borrow();
         let _time = crate::profile::span(Some(node.table.profile_tag()), crate::profile::Pass::Compose);
         let paint = node.input.as_ref().expect("已画的平表");
         input.paint_order.push(id);
@@ -362,7 +408,8 @@ impl<A: 'static> Screen<A> {
 
     fn hit_at(&self, at: Point<Px>, pane: &Pane, mut visit: impl FnMut(TickHandle, HitRegion) -> bool) -> bool {
         for (id, span) in self.input.hit_order.iter().rev() {
-            let regions = &self.tables[&id.number()].regions[span.clone()];
+            let node = self.tables[&id.number()].borrow();
+            let regions = &node.regions[span.clone()];
             for &region in regions.iter().rev() {
                 if !region.area().on_screen(pane).contains(&at) {
                     continue;
@@ -378,19 +425,19 @@ impl<A: 'static> Screen<A> {
         false
     }
 
-    fn key_path(&self, focus: FocusKey) -> impl Iterator<Item = (TickHandle, &KeyLayer<A>)> {
+    fn key_path(&self, focus: FocusKey) -> impl Iterator<Item = (TickHandle, KeyLayer<A>)> + '_ {
         let mut next = self.input.key_targets.get(&focus).copied();
         std::iter::from_fn(move || {
             let KeyAt(id, i) = next?;
-            let node = &self.tables[&id.number()];
+            let node = self.tables[&id.number()].borrow();
             next = i.checked_sub(1).map(|i| KeyAt(id, i)).or_else(|| self.outer_key(node.parent));
-            Some((id, &node.input.as_ref().expect("已画的平表").keys[i]))
+            Some((id, node.input.as_ref().expect("已画的平表").keys[i].clone()))
         })
     }
 
     fn outer_key(&self, mut parent: Option<TickHandle>) -> Option<KeyAt> {
         while let Some(id) = parent {
-            let node = &self.tables[&id.number()];
+            let node = self.tables[&id.number()].borrow();
             let len = node.input.as_ref().map_or(0, |p| p.keys.len());
             if len != 0 {
                 return Some(KeyAt(id, len - 1));
@@ -414,7 +461,8 @@ impl<A: 'static> Screen<A> {
             _ => &[],
         };
         for &id in first {
-            let Some(node) = self.tables.get(&id.number()) else { continue };
+            let Some(node_rc) = self.tables.get(&id.number()) else { continue };
+            let node = node_rc.borrow();
             let hit = self.hovered.contains(&id);
             let (taken, release) = pane.dispatch_from(id, |pane| node.table.capture_pointer(event, hit, id, pane, app));
             if let Some(release) = release {
@@ -436,7 +484,7 @@ impl<A: 'static> Screen<A> {
             return false;
         }
         for &id in self.input.paint_order.iter().rev() {
-            let node = &self.tables[&id.number()];
+            let node = self.tables[&id.number()].borrow();
             let hit = self.hovered.contains(&id);
             // 挪动也问光标刚离开的：它们的悬停要撤掉
             if hit || matches!(event, RawInput::PointerMove(_)) && node.table.pointer_in() {
@@ -451,7 +499,7 @@ impl<A: 'static> Screen<A> {
 
     fn blur_target(&self, focus: FocusKey) -> Option<std::rc::Weak<FlatView<A>>> {
         for &id in &self.input.paint_order {
-            let node = &self.tables[&id.number()];
+            let node = self.tables[&id.number()].borrow();
             if node.input.as_ref().is_some_and(|p| p.focus == focus) {
                 return Some(node.table.blur_target());
             }
@@ -477,7 +525,7 @@ impl<'a, A: 'static> Children<'a, A> {
     pub(crate) fn fit(&mut self, row: u64, table: TableView<A>, pane: &mut Pane, app: &mut Rt) {
         let id = self.screen.mount(self.parent, self.depth, row, table);
         self.screen.prepare(id, false, pane, app);
-        self.screen.tables.get_mut(&id.number()).expect("已挂上平表").visible = self.screen.frame;
+        self.screen.tables[&id.number()].borrow_mut().visible = self.screen.frame;
         if !self.fits.contains(&id) {
             self.fits.push(id);
         }
@@ -490,7 +538,8 @@ impl<'a, A: 'static> Children<'a, A> {
     pub(crate) fn place(&mut self, row: u64, table: TableView<A>, at: Placement, pane: &mut Pane, app: &mut Rt) -> TickHandle {
         let id = self.screen.mount(self.parent, self.depth, row, table);
         self.links.push(Child { id, at: Some(at), regions: self.regions.len(), scope: pane.paint_scope() });
-        self.screen.place(id, at, pane, app);
+        let mut placed = false;
+        self.screen.place(id, at, pane, app, &mut placed);
         id
     }
 
@@ -503,14 +552,14 @@ impl<'a, A: 'static> Children<'a, A> {
 
 impl<A: 'static> Drive for Screen<A> {
     fn needs_frame(&self) -> bool {
-        self.top.as_ref().is_some_and(|t| t.seen != crate::run::epoch() || t.out.needs_frame()) || self.tables.values().any(|table| table.urgent())
+        self.top.as_ref().is_some_and(|t| t.seen != crate::run::epoch() || t.out.needs_frame()) || self.tables.values().any(|table| table.borrow().urgent())
     }
 
     fn needs_surface(&self, id: TickHandle) -> bool {
         if id.number() == 1 {
             return self.top.as_ref().is_none_or(|t| t.out.needs_frame() || t.seen != crate::run::epoch());
         }
-        self.tables.get(&id.number()).is_none_or(|table| table.urgent())
+        self.tables.get(&id.number()).is_none_or(|table| table.borrow().urgent())
     }
 
     fn frame(&mut self, full: bool, pane: &mut Pane, app: &mut Rt) {
@@ -526,16 +575,21 @@ impl<A: 'static> Drive for Screen<A> {
             top.seen = crate::run::epoch();
         }
         let full = pane.take_full() | full;
-        let mut order: Vec<_> = self.tables.iter().filter(|(_, t)| t.depth > 0).map(|(&id, t)| (t.depth, id)).collect();
-        order.sort_unstable();
+        if std::mem::take(&mut self.order_dirty) {
+            self.order.clear();
+            self.order.extend(self.tables.iter().filter(|(_, t)| t.borrow().depth > 0).map(|(&id, t)| (t.borrow().depth, id)));
+            self.order.sort_unstable();
+        }
         self.prepare(self.root, full, pane, app);
-        for (_, id) in order {
+        for i in 0..self.order.len() {
+            let id = self.order[i].1;
             self.prepare(TickHandle::for_surface(id), full, pane, app);
         }
         timing.lap(Phase::Build);
         let vp = pane.view_size();
         let outer = Placement { rest: Point::default(), moved: Point::default(), size: Size::new(vp.width.0, vp.height.0), offset: Point::default() };
-        self.place(self.root, outer, pane, app);
+        let mut placed_any = false;
+        self.place(self.root, outer, pane, app, &mut placed_any);
         timing.lap(Phase::Layout);
         self.paint(self.root, pane, app);
 
@@ -544,24 +598,34 @@ impl<A: 'static> Drive for Screen<A> {
             out.add_paint(&top.out, |_| {});
         }
         let mut input = std::mem::take(&mut self.input);
-        input.clear();
-        self.hits(self.root, &mut input);
+        if placed_any || input.hit_order.is_empty() {
+            input.clear();
+            self.hits(self.root, &mut input);
+        } else {
+            input.clear_emit();
+        }
         self.emit(self.root, &mut out, &mut input);
         self.input = input;
         if let Some(top) = &self.top {
             out.finish_surface(&top.out);
         }
         if crate::profile::measuring() {
-            for node in self.tables.values_mut().filter(|n| n.visible == self.frame) {
+            for node_rc in self.tables.values() {
+                let mut node = node_rc.borrow_mut();
+                if node.visible != self.frame {
+                    continue;
+                }
                 let picture = node.out.fingerprint();
                 crate::profile::painted(node.table.profile_tag(), node.picture == Some(picture));
                 node.picture = Some(picture);
             }
         }
         self.tables.retain(|_, n| {
+            let n = n.borrow();
             if n.visible == self.frame {
                 true
             } else {
+                self.order_dirty = true;
                 pane.release_surface(&n.out);
                 false
             }
@@ -578,7 +642,7 @@ impl<A: 'static> Drive for Screen<A> {
                 for (id, layer) in self.key_path(focus) {
                     let Some(key) = &layer.key else { continue };
                     let took = pane.dispatch_from(id, |pane| match key {
-                        KeyAction::Edit => self.tables[&id.number()].table.edit_key(event, pane, app),
+                        KeyAction::Edit => self.tables[&id.number()].borrow().table.edit_key(event, pane, app),
                         KeyAction::Rule(rule) => rule.key(event, pane, app),
                     });
                     if took {
@@ -593,11 +657,11 @@ impl<A: 'static> Drive for Screen<A> {
                 match event {
                     RawInput::PointerDown(_) => {
                         let tables = &self.tables;
-                        self.held = self.input.paint_order.iter().copied().filter(|id| tables.get(&id.number()).is_some_and(|n| n.table.holds())).collect();
+                        self.held = self.input.paint_order.iter().copied().filter(|id| tables.get(&id.number()).is_some_and(|n| n.borrow().table.holds())).collect();
                     }
                     _ if !self.held.is_empty() => {
                         let tables = &self.tables;
-                        self.held.retain(|id| tables.get(&id.number()).is_some_and(|n| n.table.holds()));
+                        self.held.retain(|id| tables.get(&id.number()).is_some_and(|n| n.borrow().table.holds()));
                     }
                     _ => {}
                 }
@@ -618,15 +682,17 @@ impl<A: 'static> Drive for Screen<A> {
             if !hovered.contains(id) {
                 return None;
             }
-            let style = self.tables[&id.number()].input.as_ref()?.cursor;
+            let node = self.tables[&id.number()].borrow();
+            let style = node.input.as_ref()?.cursor;
             (style != CursorKind::Arrow).then_some(style)
         }).unwrap_or_default();
         let mut any = false;
         if hovered != self.hovered {
             let old = std::mem::replace(&mut self.hovered, hovered);
             for id in old.iter().chain(&self.hovered) {
-                if old.contains(id) != self.hovered.contains(id) && let Some(node) = self.tables.get_mut(&id.number()) {
-                    node.need_place = true;
+                if old.contains(id) != self.hovered.contains(id) && let Some(node_rc) = self.tables.get(&id.number()) {
+                    let mut node = node_rc.borrow_mut();
+                    node.need_paint = true;
                     node.hover = true;
                     any = true;
                 }
@@ -678,13 +744,13 @@ impl<A: 'static> Drive for Screen<A> {
         if let Some((focus, owner, bounds)) = self.input.ime
             && pane.focused() == Some(focus)
         {
-            self.tables[&owner.number()].table.with_ime(bounds, pane, app, f);
+            self.tables[&owner.number()].borrow().table.with_ime(bounds, pane, app, f);
         }
     }
 
     fn images_uploaded(&mut self) {
-        for node in self.tables.values_mut() {
-            node.out.images_uploaded();
+        for node in self.tables.values() {
+            node.borrow_mut().out.images_uploaded();
         }
     }
 }

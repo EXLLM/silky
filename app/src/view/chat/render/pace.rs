@@ -208,7 +208,6 @@ pub(in crate::view) struct ListSeat {
     pub(super) turned: Cell<bool>,
     /// 整列排版时舍掉的零头之和（工具栏区域、头像行、收起中的高度，见 Seat::fine）：内容实际比排出来的高这么多
     pub(super) fold: Cell<f32>,
-    pub(super) wheels: RefCell<Vec<(WheelInput, Instant)>>,
 }
 
 impl ListSeat {
@@ -226,7 +225,6 @@ impl ListSeat {
             content: Cell::new(0.0),
             turned: Cell::new(false),
             fold: Cell::new(0.0),
-            wheels: RefCell::default(),
         }
     }
 
@@ -300,7 +298,8 @@ impl Scroller for ListSeat {
     }
 
     fn wheel(&self, e: &WheelInput) -> bool {
-        self.wheels.borrow_mut().push((e.clone(), silky_flat::input_time()));
+        // 滚动只改自己的物理状态，由引擎唤醒列表，不经过会让世界失效的事件回调。
+        self.scroll.borrow_mut().wheel_at(e, silky_flat::input_time());
         true
     }
 }
@@ -372,14 +371,6 @@ impl ChatView {
 
     pub(in crate::view::chat) fn set_hot(&mut self, h: Hot, on: bool) {
         self.hot = if on { Some(h) } else { self.hot.filter(|x| *x != h) };
-    }
-
-    /// 滚轮、触控板：已经在滚的下一帧就跟上，不用整个推进
-    pub(super) fn take_wheels(&mut self) {
-        let mut s = self.scroll.borrow_mut();
-        for (e, at) in self.seat.wheels.take() {
-            s.wheel_at(&e, at);
-        }
     }
 
     /// 每一帧写表之前推进一步。动的只有滚动、各自走的字时，只推进时钟与滚动的物理，表不用重写
@@ -620,8 +611,11 @@ impl ChatView {
             }
         }
         // 工具栏关着：复位时记下的“等着重新加载”作废，下次拉出来走它自己的滑出动画
-        if bar_h <= 0.05 && m.toolbar_at.get().is_nan() {
-            m.toolbar_at.set(f64::NEG_INFINITY);
+        if bar_h <= 0.05 {
+            m.bar_spot.scroll.set(0.0);
+            if m.toolbar_at.get().is_nan() {
+                m.toolbar_at.set(f64::NEG_INFINITY);
+            }
         }
         // 联网搜索的网页；没有的话是群聊裁判对各成员的判定
         let rows = if m.sources.is_empty() { m.perceived.len() } else { m.sources.len() };

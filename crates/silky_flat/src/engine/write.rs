@@ -19,6 +19,7 @@ use crate::text_fx::{text_fx, TextFx, FX_BURST};
 use crate::ui::{Ui, ICON_HELD, SWAP_FX, SWAP_IN, SWAP_LOCK, SWAP_RELOAD, SWAP_SLOW};
 
 use super::*;
+use super::paint::solid_linked_bar;
 
 impl<A: 'static> Engine<A> {
     /// 状态变了：整个重写一遍。instant 时改动直接到位，不打断别的正在动的
@@ -26,7 +27,6 @@ impl<A: 'static> Engine<A> {
         self.now = now;
         self.spare_inks();
         std::mem::swap(&mut self.prev, &mut self.cur);
-        std::mem::swap(&mut self.prev_slot, &mut self.slot);
         self.cur.clear();
         self.mem.now = now;
         for e in self.mem.edits.values() {
@@ -36,12 +36,126 @@ impl<A: 'static> Engine<A> {
             let mut ui = Ui { f: &mut self.cur, mem: &mut self.mem, stack: SmallVec::new(), scrolls: SmallVec::new() };
             view(&mut ui);
         }
+        // 最近离场的列表保留滚动位置和测量。历史过多时只留下当前表需要的项。
+        if self.mem.lists.len() > 64.max(self.cur.lists.len() * 2)
+            || self.mem.size.len() > 2048.max(self.cur.reads.len() * 2)
+            || self.mem.scroll.len() > 2048.max(self.scroll_rows.len() * 2)
+            || self.mem.folding.len() > 2048
+        {
+            let mut active: FastMap<_, _> = self.cur.rows.iter().map(|r| (r.id, ())).collect();
+            active.extend(self.cur.reads.iter().map(|&(id, _)| (id, ())));
+            self.mem.size.retain(|id, _| active.contains_key(id));
+            self.mem.scroll.retain(|id, _| active.contains_key(id));
+            self.mem.folding.retain(|id, _| active.contains_key(id));
+            active.clear();
+            active.extend(self.cur.lists.iter().map(|l| (l.id, ())));
+            self.mem.lists.retain(|id, _| active.contains_key(id));
+        }
         self.mem.edits.retain(|_, e| e.borrow().seen);
         self.cur.acts.sort_by_key(|a| (a.row, a.on));
         crate::profile::wrote(&self.cur, &self.prev);
         self.cur.comes.sort_by_key(|c| c.row);
         self.cur.swings.sort_by_key(|s| s.row);
+        // 保持原来的绘制顺序，另存按起点排序的区间最大终点。
+        for s in &self.cur.sweeps {
+            self.cur.swept.push((s.row, s.row + self.cur.rows[s.row as usize].len));
+        }
+        self.cur.swept.sort_unstable();
+        let mut end = 0;
+        for (_, hi) in &mut self.cur.swept {
+            end = end.max(*hi);
+            *hi = end;
+        }
+        self.cur.pose_groups.sort_unstable();
+        self.cur.pose_groups.dedup();
+        // 绑定关系独立于 Row 内容，绑定或解绑时即使整表相同也要更新分组。
+        self.regroup |= self.cur.pose_groups != self.prev.pose_groups;
         self.te.end();
+        self.run = (i64::MIN, 0);
+        let reused = self.reuse_rows();
+        if !reused {
+            self.reindex();
+        }
+        for &i in &self.bar_rows {
+            let at = self.slot[i as usize] as usize;
+            let (_, paints) = self.s.own[at];
+            if paints != 0 && paints as usize != 2 + self.shadow_count(&self.cur.rows[i as usize]) {
+                self.s.stale[at] = true;
+                self.any_p = true;
+            }
+        }
+        self.swung(reused);
+        for k in 0..self.turned.len() {
+            let (at, from) = self.turned[k];
+            let i = self.row_of[at as usize];
+            if i == u32::MAX {
+                continue;
+            }
+            let Moves { look: mut secs, look_curve: mut curve, sweep, .. } = self.cur.rows[i as usize].style().moves;
+            if !instant && secs > 0.0 {
+                let r = &self.cur.rows[i as usize];
+                let to = paints::look(&self.mem.palette, &r.style().paint, ink_of(r));
+                // 墨染按长度定时长；两头缓、中间匀，糊得最厉害的时候正在半路
+                if sweep && to.ink != from.ink && let Some(t) = r.ty() {
+                    let sz = self.s.out[at as usize].size();
+                    let rows = (sz.height / t.line_height()).round().max(1.0);
+                    secs = (SWEEP_BASE + rows * sz.width / SWEEP_SPEED).min(SWEEP_MAX);
+                    curve = Curve::EASE_IN_OUT;
+                }
+                let old = self.s.live[at as usize].as_ref().and_then(|l| l.turn);
+                self.live_mut(at).turn = Turn::toward(old.as_ref(), from, to, now, secs, curve);
+            }
+            self.write_own(i as usize);
+        }
+        self.turned.clear();
+        self.follow_rows(now, instant);
+        (self.bars_due, self.laid) = (true, true);
+        if self.mouse.is_some() || !self.hovered.is_empty() {
+            self.hover_due = true;
+        }
+    }
+
+    /// 行完全相同或只有少数位移、透明度改变时，保留槽号和按行分类的索引。
+    /// 闭包、事件、文字表仍是本帧的。确认整表符合条件后才能产生动画等副作用。
+    fn reuse_rows(&mut self) -> bool {
+        let (a, b) = (&self.cur, &self.prev);
+        if a.rows.is_empty() || a.rows.len() != b.rows.len()
+            || !a.entries.iter().map(|e| e.0).eq(b.entries.iter().map(|e| e.0)) {
+            return false;
+        }
+        // 把相同前缀留在 run，末行文字或样式变化时 diff 不再比较一遍。
+        let mut i = self.same_until(0, 0);
+        let prefix = self.run;
+        let mut edits = SmallVec::<[usize; 16]>::new();
+        while i < self.cur.rows.len() {
+            let (x, y) = (&self.cur.rows[i], &self.prev.rows[i]);
+            // num[3] 参与模糊等分类。密集变化交还常规差分，限制试探成本。
+            let same_base = x.id == y.id
+                && x.text == y.text
+                && x.tstyle == y.tstyle
+                && x.len == y.len
+                && x.flags == y.flags
+                && x.extra == y.extra
+                && (x.style == y.style || *x.style() == *y.style());
+            if edits.len() == edits.inline_size() || x.num[3].to_bits() != y.num[3].to_bits() || !same_base {
+                self.run = prefix;
+                return false;
+            }
+            edits.push(i);
+            i = self.same_until(i + 1, i + 1);
+        }
+        for i in edits {
+            let (x, y) = (self.cur.rows[i], self.prev.rows[i]);
+            if !Self::row_same(&x, &y) {
+                self.changed(i, &x, &y, self.slot[i]);
+            }
+        }
+        true
+    }
+
+    fn reindex(&mut self) {
+        std::mem::swap(&mut self.prev_slot, &mut self.slot);
+        self.linked_shadows = 0;
         self.icons.clear();
         self.special.clear();
         self.grows.clear();
@@ -73,6 +187,9 @@ impl<A: 'static> Engine<A> {
                 }
                 if r.is(flag::BAR) {
                     self.bar_rows.push(i as u32);
+                    if solid_linked_bar(r) {
+                        self.linked_shadows = self.linked_shadows.max(r.style().paint.shadows.len());
+                    }
                 }
             }
             let st = r.style();
@@ -85,46 +202,59 @@ impl<A: 'static> Engine<A> {
                 self.scroll_rows.push(i as u32);
             }
         }
+        self.panels.clear();
+        self.owner.clear();
+        if !self.bar_rows.is_empty() {
+            self.panels.resize(self.cur.rows.len(), false);
+            for &i in &self.bar_rows {
+                if let Some(v) = self.panels.get_mut(self.cur.parent[i as usize] as usize) {
+                    *v = true;
+                }
+            }
+            for &p in &self.cur.parent {
+                let owner = if p == u32::MAX || self.panels[p as usize] { p } else { self.owner[p as usize] };
+                self.owner.push(owner);
+            }
+        }
+        if !self.fitted.is_empty() || !self.waves.is_empty() {
+            let mut active = FastMap::default();
+            for f in &self.cur.fits {
+                active.insert(self.cur.rows[f.row as usize].id, ());
+            }
+            self.fitted.retain(|id, _| active.contains_key(id));
+            active.clear();
+            for &(row, ..) in &self.cur.entries {
+                active.insert(self.cur.rows[row as usize].id, ());
+            }
+            self.waves.retain(|id, _| active.contains_key(id));
+        }
         self.find_items();
         self.diff();
+        self.ghost_index.clear();
         self.row_of.clear();
         self.row_of.resize(self.s.len(), u32::MAX);
         for (i, &at) in self.slot.iter().enumerate() {
             self.row_of[at as usize] = i as u32;
         }
-        self.swung();
-        for k in 0..self.turned.len() {
-            let (at, from) = self.turned[k];
-            let i = self.row_of[at as usize];
-            if i == u32::MAX {
-                continue;
+        self.id_row_valid = false;
+        self.pulse_visible = !self.pulse_rows.is_empty();
+        self.labels.clear();
+        self.worded_rows.clear();
+        for (i, r) in self.cur.rows.iter().enumerate() {
+            if r.worded() && !r.is(flag::DRAW) {
+                self.labels.push(i as u32);
             }
-            let Moves { look: mut secs, look_curve: mut curve, sweep, .. } = self.cur.rows[i as usize].style().moves;
-            if !instant && secs > 0.0 {
-                let r = &self.cur.rows[i as usize];
-                let to = paints::look(&self.mem.palette, &r.style().paint, ink_of(r));
-                // 墨染按长度定时长；两头缓、中间匀，糊得最厉害的时候正在半路
-                if sweep && to.ink != from.ink && let Some(t) = r.ty() {
-                    let sz = self.s.out[at as usize].size();
-                    let rows = (sz.height / t.line_height()).round().max(1.0);
-                    secs = (SWEEP_BASE + rows * sz.width / SWEEP_SPEED).min(SWEEP_MAX);
-                    curve = Curve::EASE_IN_OUT;
-                }
-                let old = self.s.live[at as usize].as_ref().and_then(|l| l.turn);
-                self.live_mut(at).turn = Turn::toward(old.as_ref(), from, to, now, secs, curve);
+            if r.worded() && r.flags & (flag::SWAP | flag::DRAW) == 0 {
+                self.worded_rows.push(i as u32);
             }
-            self.write_own(i as usize);
         }
-        self.turned.clear();
-        self.follow_rows(now, instant);
-        (self.bars_due, self.hover_due, self.laid) = (true, true, true);
     }
 
     /// 写完：按曲线走的各块按此刻重摆；哪些行按曲线走换了，就重新分组（按曲线走的自己占一组）
-    fn swung(&mut self) {
+    fn swung(&mut self, reused: bool) {
         let slots = |f: &Frame<A>, slot: &[u32]| f.swings.iter().map(|s| slot.get(s.row as usize).copied().unwrap_or(u32::MAX)).collect::<SmallVec<[u32; 8]>>();
         let now = slots(&self.cur, &self.slot);
-        self.regroup |= now != slots(&self.prev, &self.prev_slot);
+        self.regroup |= now != slots(&self.prev, if reused { &self.slot } else { &self.prev_slot });
         for at in now {
             self.due(at);
         }
@@ -133,6 +263,7 @@ impl<A: 'static> Engine<A> {
     /// 哪些行是会入场的条目：从写了 entrance 的滚动区域往里找，更里面的滚动区域不算
     fn find_items(&mut self) {
         self.reveal_rows.clear();
+        self.reveal_end.clear();
         let was = std::mem::take(&mut self.items);
         self.items.resize(self.cur.rows.len(), false);
         for k in 0..self.cur.entries.len() {
@@ -154,6 +285,7 @@ impl<A: 'static> Engine<A> {
                 }
                 i += 1;
             }
+            self.reveal_end.push(self.reveal_rows.len());
         }
         self.regroup |= self.items != was;
     }
@@ -201,12 +333,32 @@ impl<A: 'static> Engine<A> {
         }
     }
 
-    pub(super) fn live_mut(&mut self, at: u32) -> &mut Live {
-        self.due(at);
-        if !self.live.contains(&at) {
+    pub(super) fn queue_live(&mut self, at: u32) {
+        if !std::mem::replace(&mut self.s.queued[at as usize], true) {
             self.live.push(at);
         }
+    }
+
+    pub(super) fn live_mut(&mut self, at: u32) -> &mut Live {
+        self.due(at);
+        self.queue_live(at);
         self.s.live[at as usize].get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    fn row_same(x: &Row, y: &Row) -> bool {
+        if bytemuck::cast_ref::<Row, [u64; 8]>(x) == bytemuck::cast_ref::<Row, [u64; 8]>(y) {
+            return true;
+        }
+        x.id == y.id
+            && x.text == y.text
+            && x.tstyle == y.tstyle
+            && x.num.map(f32::to_bits) == y.num.map(f32::to_bits)
+            && x.len == y.len
+            && x.flags == y.flags
+            && x.extra == y.extra
+            && x.style != y.style
+            && *x.style() == *y.style()
     }
 
     /// cur[c..] 与 prev[p..] 从 c 起连续相同到哪（不含）。按 c - p 记住上次比到的地方，一遍下来总共只比一轮
@@ -218,7 +370,7 @@ impl<A: 'static> Engine<A> {
         }
         let (a, b) = (&self.cur.rows[c..], &self.prev.rows[p..]);
         let n = a.len().min(b.len());
-        let k = a[..n].iter().zip(&b[..n]).position(|(x, y)| bytemuck::cast_ref::<Row, [u64; 8]>(x) != bytemuck::cast_ref::<Row, [u64; 8]>(y)).unwrap_or(n);
+        let k = a[..n].iter().zip(&b[..n]).position(|(x, y)| !Self::row_same(x, y)).unwrap_or(n);
         self.run = (delta, c + k);
         c + k
     }
@@ -228,8 +380,7 @@ impl<A: 'static> Engine<A> {
         self.slot.clear();
         self.slot.resize(n, u32::MAX);
         self.ldirty.clear();
-        self.ldirty.resize(n, false);
-        self.run = (i64::MIN, 0);
+        self.ldirty.resize(n, LayoutDirty::Clean);
         let pn = self.prev.rows.len();
         if n == 0 {
             if pn > 0 {
@@ -247,14 +398,19 @@ impl<A: 'static> Engine<A> {
         }
         if self.any_l {
             for i in (0..n).rev() {
-                if self.ldirty[i] {
+                let dirty = self.ldirty[i];
+                if dirty != LayoutDirty::Clean {
                     let l = &self.cur.rows[i].style().l;
                     self.column_wrap |= l.display == Display::Flex && l.wrap != FlexWrap::NoWrap && !matches!(l.direction, FlexDirection::Row | FlexDirection::RowReverse);
                     let p = self.cur.parent[i];
                     if p != u32::MAX {
-                        self.ldirty[p as usize] = true;
+                        self.ldirty[p as usize] = self.ldirty[p as usize].max(dirty);
                     }
-                    self.s.forget_layout(self.slot[i] as usize);
+                    let at = self.slot[i] as usize;
+                    if dirty == LayoutDirty::Recompile {
+                        self.s.plan[at] = crate::solve::Plan::compile(&self.cur.rows, &self.slot, &self.s.plan, i);
+                    }
+                    self.s.forget_layout(at);
                 }
             }
         }
@@ -286,10 +442,13 @@ impl<A: 'static> Engine<A> {
         let (ka, kb) = (a.ty().map(|t| t.shape()), b.ty().map(|t| t.shape()));
         self.due(at);
         // 从不动变成会带着里面的动，或反过来
-        self.regroup |= !same_style || a.flags != b.flags || (0..3).any(|k| (a.num[k] == 0.0) != (b.num[k] == 0.0));
+        let style_regroup = !same_style && (a.len > 1 || b.len > 1 || sa.clip != sb.clip);
+        self.regroup |= style_regroup || a.flags != b.flags || (sa.clip && a.extra != b.extra) || (a.len > 1 && b.len > 1
+            && (0..3).any(|k| (a.num[k] == 0.0) != (b.num[k] == 0.0)));
         let text = a.text != b.text || ka != kb;
-        if text || (!same_style && sa.l != sb.l) || a.is(flag::CLOSED) != b.is(flag::CLOSED) {
-            self.ldirty[c] = true;
+        let recompile = (!same_style && sa.l != sb.l) || (a.text == 0) != (b.text == 0);
+        if text || recompile || a.is(flag::CLOSED) != b.is(flag::CLOSED) {
+            self.ldirty[c] = if recompile { LayoutDirty::Recompile } else { LayoutDirty::Measure };
             self.any_l = true;
             self.due_fold(self.cur.parent[c]);
         }
@@ -422,19 +581,28 @@ impl<A: 'static> Engine<A> {
             return;
         }
         // 对不上了：剩下的按 id 找（重了 id 的按先后配）
-        self.ldirty[cp] = true;
+        self.ldirty[cp] = LayoutDirty::Recompile;
         self.any_l = true;
         (self.relist, self.regroup) = (true, true);
         self.due_fold(cp as u32);
         let mut left: FastMap<u64, SmallVec<[u32; 1]>> = FastMap::default();
+        let mut duplicates = false;
         let mut k = p;
         while k < pe {
-            left.entry(self.prev.rows[k].id).or_default().push(k as u32);
+            let queue = left.entry(self.prev.rows[k].id).or_default();
+            duplicates |= !queue.is_empty();
+            queue.push(k as u32);
             k += self.prev.rows[k].len as usize;
+        }
+        // 反转一次，从尾部按旧顺序取，避免重复键每次移除队首都搬动整段。
+        if duplicates {
+            for queue in left.values_mut() {
+                queue.reverse();
+            }
         }
         while c < ce {
             let id = self.cur.rows[c].id;
-            let found = left.get_mut(&id).and_then(|v| (!v.is_empty()).then(|| v.remove(0)));
+            let found = left.get_mut(&id).and_then(SmallVec::pop);
             match found {
                 Some(p) => self.pair(c, p as usize),
                 None => self.enter(c),
@@ -444,7 +612,8 @@ impl<A: 'static> Engine<A> {
         let mut k = p;
         while k < pe {
             let len = self.prev.rows[k].len as usize;
-            if left.get(&self.prev.rows[k].id).is_some_and(|v| v.contains(&(k as u32))) {
+            // 同键未匹配的行必为后缀，从第一条剩余行开始都退场。
+            if left.get(&self.prev.rows[k].id).and_then(|v| v.last()).is_some_and(|&first| first <= k as u32) {
                 self.exit(k);
             }
             k += len;
@@ -456,15 +625,36 @@ impl<A: 'static> Engine<A> {
         (self.relist, self.regroup) = (true, true);
         (self.any_l, self.any_p) = (true, true);
         // 正在退场的回来了：接着它的槽，从此刻的位置继续
-        let back = self.ghosts.iter().position(|g| g.rows[0].id == self.cur.rows[c].id).map(|g| self.ghosts.swap_remove(g));
-        let map: FastMap<u64, u32> = back.as_ref().map(|g| g.rows.iter().zip(&g.slots).map(|(r, s)| (r.id, *s)).collect()).unwrap_or_default();
-        let mut used: SmallVec<[u32; 16]> = SmallVec::new();
+        let id = self.cur.rows[c].id;
+        // 单次差分内按需建索引。重复键仍取最前面的，交换删除后同步尾项的位置。
+        let found = if self.ghost_index.is_empty() && self.ghosts.len() < 32 {
+            self.ghosts.iter().position(|g| g.rows[0].id == id)
+        } else {
+            if self.ghost_index.is_empty() {
+                self.ghost_index.extend(self.ghosts.iter().enumerate().map(|(i, g)| (g.rows[0].id, i)));
+            }
+            self.ghost_index.range((id, 0)..=(id, usize::MAX)).next().map(|&(_, i)| i)
+        };
+        let mut back = found.map(|i| {
+            let g = self.ghosts.swap_remove(i);
+            if self.ghost_index.remove(&(id, i)) && i < self.ghosts.len() {
+                let moved = self.ghosts[i].rows[0].id;
+                self.ghost_index.remove(&(moved, self.ghosts.len()));
+                self.ghost_index.insert((moved, i));
+            }
+            g
+        });
+        let mut map: FastMap<u64, usize> = back
+            .as_ref()
+            .map(|g| g.rows.iter().enumerate().map(|(idx, r)| (r.id, idx)).collect())
+            .unwrap_or_default();
         let quiet = self.cur.rows[c].style().moves.quiet;
         for i in c..c + len {
             let r = self.cur.rows[i];
-            let at = match map.get(&r.id).filter(|at| !used.contains(at)) {
-                Some(&at) => {
-                    used.push(at);
+            let at = match back.as_mut().and_then(|g| map.remove(&r.id).map(|idx| (g, idx))) {
+                Some((g, idx)) => {
+                    let at = g.slots[idx];
+                    g.slots[idx] = u32::MAX;
                     self.s.forget_layout(at as usize);
                     self.s.stale[at as usize] = true;
                     if let Some(l) = self.s.live[at as usize].as_mut() {
@@ -510,13 +700,13 @@ impl<A: 'static> Engine<A> {
                 }
             };
             self.slot[i] = at;
-            self.ldirty[i] = true;
+            self.ldirty[i] = LayoutDirty::Recompile;
             self.due(at);
         }
         if let Some(g) = back {
             self.spare.extend((g.clip != 0).then_some(g.clip));
             for s in g.slots {
-                if !used.contains(&s) {
+                if s != u32::MAX {
                     self.release(s);
                 }
             }
@@ -528,8 +718,8 @@ impl<A: 'static> Engine<A> {
         (self.relist, self.regroup) = (true, true);
         (self.any_l, self.any_p) = (true, true);
         let secs = self.prev.rows[p].style().moves.exit;
-        let slots = self.prev_slot[p..p + len].to_vec();
         if secs > 0.0 && !self.first {
+            let slots = self.prev_slot[p..p + len].to_vec();
             let layer = self.layer.clone();
             let mut layer = layer.borrow_mut();
             let mut insts = Vec::new();
@@ -542,7 +732,7 @@ impl<A: 'static> Engine<A> {
             let own = self.s.recs[slots[0] as usize].cut;
             let clip = if outer == 0 || outer == own { 0 } else { self.record(&mut layer) };
             if clip != 0 {
-                let c = layer.clips[outer as usize];
+                let c = layer.resolved_clip(outer as usize);
                 layer.set_clip(clip, c);
             }
             let mut from = Vec::with_capacity(len);
@@ -558,11 +748,14 @@ impl<A: 'static> Engine<A> {
                 layer.set_node(at, still, self.s.span[at as usize]);
             }
             drop(layer);
+            if !self.ghost_index.is_empty() {
+                self.ghost_index.insert((self.prev.rows[p].id, self.ghosts.len()));
+            }
             self.ghosts.push(Ghost { rows: self.prev.rows[p..p + len].to_vec(), slots, from, start: self.now, secs, insts, clip });
             return;
         }
-        for at in slots {
-            self.release(at);
+        for k in p..p + len {
+            self.release(self.prev_slot[k]);
         }
     }
 
@@ -589,5 +782,18 @@ impl<A: 'static> Engine<A> {
         let r = std::mem::take(&mut self.s.recs[i]);
         self.spare.extend([r.group, r.inner, r.cut, r.tint].into_iter().filter(|r| *r != 0));
         self.s.free.push(at);
+    }
+}
+
+// 仅用于固定拓扑、无动画的普通叶子实验。槽号只在两次结构更新之间有效。
+#[cfg(test)]
+impl Engine<()> {
+    pub(crate) fn probe_shift_leaf(&mut self, at: u32, dx: f32) {
+        let i = self.row_of[at as usize] as usize;
+        let row = &mut self.cur.rows[i];
+        assert_eq!(row.len, 1);
+        assert_eq!(row.style().moves.shift, 0.0);
+        row.num[0] = dx;
+        self.due(at);
     }
 }

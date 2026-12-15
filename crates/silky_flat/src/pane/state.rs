@@ -63,7 +63,7 @@ pub(super) enum TouchPan {
 }
 
 /// 摆放时确定的范围，查询时按当前动画层的位置换算。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputArea {
     pub(super) bounds: Rect<Px>,
     pub(super) layer: u32,
@@ -313,6 +313,8 @@ pub struct Pane {
     pub(super) uploaded: bool,
     /// 上一帧因为字形贴图集装满而补画过（见 draw 末尾）：一帧就要塞满整页的画面不再接着补，免得每帧清空、重画个不停
     pub(super) atlas_retried: bool,
+    /// 上一帧因交换链重配跳过而补要过一帧：连续跳过时不再盲目链式要帧
+    pub(super) skip_retried: bool,
     /// 上一帧画完时 dirty 还是真的（这一帧与它相连），见 frame_chained
     pub(super) chain_next: bool,
     pub(super) chained: bool,
@@ -395,6 +397,7 @@ impl Pane {
             landed: false,
             uploaded: false,
             atlas_retried: false,
+            skip_retried: false,
             chain_next: false,
             chained: false,
             chained_now: Rc::default(),

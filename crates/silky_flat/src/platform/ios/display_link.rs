@@ -1,5 +1,7 @@
 //! `CADisplayLink` 按垂直同步出帧，界面没东西要画时暂停
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -37,6 +39,7 @@ define_class!(
 pub(crate) struct DisplayLink {
     link: Retained<CADisplayLink>,
     _target: Retained<DisplayLinkTarget>,
+    requested: Cell<bool>,
 }
 
 impl DisplayLink {
@@ -56,15 +59,23 @@ impl DisplayLink {
         link.setPaused(true);
         // SAFETY: 主线程的 run loop；用 common modes，UIKit 跟踪触摸时帧也不停
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        Self { link, _target: target }
+        Self { link, _target: target, requested: Cell::new(false) }
     }
 
-    pub(crate) fn pause(&self) {
-        self.link.setPaused(true);
+    pub(crate) fn request_frame(&self) {
+        if !self.requested.replace(true) && self.link.isPaused() {
+            self.link.setPaused(false);
+        }
     }
 
-    pub(crate) fn resume(&self) {
-        self.link.setPaused(false);
+    pub(crate) fn begin_frame(&self) {
+        self.requested.set(false);
+    }
+
+    pub(crate) fn end_frame(&self) {
+        if !self.requested.get() {
+            self.link.setPaused(true);
+        }
     }
 }
 

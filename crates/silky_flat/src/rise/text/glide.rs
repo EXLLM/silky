@@ -39,3 +39,71 @@ impl Glide {
 pub(crate) fn face(size: Px, line: Px) -> Face {
     Face { size: size.as_f32(), lh: line.as_f32(), align: TextAlign::Left }
 }
+
+/// 编辑使旧字换行时保留原位置。每个字单独记起点，连续打字不重启已经在走的动画。
+#[derive(Clone, Copy)]
+struct Move {
+    from: crate::Point<Px>,
+    start: f64,
+}
+
+impl Move {
+    fn at(self, now: f64) -> crate::Point<Px> {
+        let t = ((now - self.start) as f32 / crate::fx::GLIDE).clamp(0.0, 1.0);
+        let left = 1.0 - crate::Curve::EASE_OUT.eval(t);
+        crate::Point::new(self.from.x * left, self.from.y * left)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Reflow {
+    moves: Rc<Vec<Option<Move>>>,
+    until: f64,
+}
+
+impl Reflow {
+    pub fn active(&self, now: f64) -> bool {
+        now < self.until
+    }
+
+    pub fn offset(&self, ord: usize, now: f64) -> crate::Point<Px> {
+        self.moves.get(ord).copied().flatten().map(|m| m.at(now)).unwrap_or_default()
+    }
+
+    // 前缀按原序号匹配，后缀从末尾对齐。新字只走原有的入场动画。
+    pub fn between(old: &Layout, new: &Layout, was: Option<&Self>, old_count: usize, changed: std::ops::Range<usize>,
+                   lh: Px, cfg: &crate::rise::config::CharRiseConfig, now: f64) -> Option<Self> {
+        let count = |l: &Layout| l.info.iter().map(|i| i.ords as usize).sum::<usize>();
+        let (a, b) = (old_count, count(new));
+        if a == 0 || b == 0 || a.max(b) > cfg.max_slots || changed.end > b {
+            return None;
+        }
+        let before = old.full_slots(lh, cfg.stagger_mode);
+        let after = new.full_slots(lh, cfg.stagger_mode);
+        let mut moves = vec![None; b];
+        let mut until = now;
+        let mut prev = before.slots.iter().peekable();
+        for slot in &after.slots {
+            let i = slot.ordinal as usize;
+            if changed.contains(&i) || i >= b {
+                continue;
+            }
+            let j = if i < changed.start { i } else { a.checked_sub(b - i)? };
+            while prev.next_if(|s| (s.ordinal as usize) < j).is_some() {}
+            let Some(p) = prev.peek().filter(|s| s.ordinal as usize == j) else { continue };
+            let running = was.and_then(|w| w.moves.get(j)).copied().flatten()
+                .filter(|m| now - m.start < f64::from(crate::fx::GLIDE));
+            let m = if p.row_top != slot.row_top {
+                let d = running.map(|m| m.at(now)).unwrap_or_default();
+                Move { from: crate::Point::new(p.x + d.x - slot.x, p.row_top + d.y - slot.row_top), start: now }
+            } else if let Some(m) = running {
+                m
+            } else {
+                continue;
+            };
+            until = until.max(m.start + f64::from(crate::fx::GLIDE));
+            moves[i] = Some(m);
+        }
+        (until > now).then(|| Self { moves: Rc::new(moves), until })
+    }
+}

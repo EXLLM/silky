@@ -8,16 +8,6 @@ If you like Silky, please give it a star—thank you!
 
 ---
 
-## Visual Showcase
-
-Silky's showcase video (1K / 60Hz):
-
-<video src="film-out/silky-flow-showcase-175-en-1k-60hz.mp4" controls width="100%"></video>
-
-[▶ View / download the showcase video (silky-flow-showcase-175-en-1k-60hz.mp4)](film-out/silky-flow-showcase-175-en-1k-60hz.mp4)
-
----
-
 ## Building & Running on Linux, Windows, and macOS
 
 Requires a recent stable Rust toolchain (1.99 was used during development).

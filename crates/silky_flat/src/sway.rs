@@ -267,6 +267,9 @@ pub(crate) struct Nodes {
     /// 由外到里的求值顺序
     order: Vec<u32>,
     order_dirty: bool,
+    /// 上一次是按哪个时刻、哪个缩放求的值。同一帧里 advance 与 update_scene 各求一次，
+    /// 时刻、缩放都没变、也没有新层时结果必然相同：第二遍直接省掉（弹簧多时是每帧实打实的开销）
+    last: Option<(Instant, u32)>,
 }
 
 impl Nodes {
@@ -367,6 +370,13 @@ impl Nodes {
     /// 求出各层此刻的值（设备像素），由外到里
     pub fn evaluate(&mut self, now: Instant, scale: f32) {
         self.ensure_root();
+        // 同一帧里求两遍（advance 一次、update_scene 一次）：时刻与缩放都没变时，
+        // 各层的值是按时刻解出来的，结果必然相同，跳过第二遍
+        let stamp = (now, scale.to_bits());
+        if !self.order_dirty && self.last == Some(stamp) {
+            return;
+        }
+        self.last = Some(stamp);
         if std::mem::take(&mut self.order_dirty) {
             self.order.clear();
             self.order.extend((1..self.slots.len() as u32).filter(|&i| self.slots[i as usize].is_some()));

@@ -143,7 +143,7 @@ pub(crate) fn wrote<A>(a: &crate::frame::Frame<A>, b: &crate::frame::Frame<A>) {
         {
             entry.changed += 1;
         } else if opaque(a) || opaque(b) || a.acts.len() != b.acts.len() || !a.acts.iter().zip(&b.acts).all(|(a, b)| {
-            !a.captures && !b.captures && a.row == b.row && a.on == b.on && std::ptr::fn_addr_eq(a.call, b.call)
+            a.len == 0 && b.len == 0 && a.row == b.row && a.on == b.on && std::ptr::fn_addr_eq(a.call, b.call)
         }) {
             entry.unknown += 1;
             *cost.pending.entry(table).or_default() += 1;

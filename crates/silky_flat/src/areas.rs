@@ -192,23 +192,26 @@ fn a_long_line_wraps_and_a_click_lands_on_the_right_row() {
 #[test]
 fn wheel_scrolls_and_typing_comes_back_to_the_caret() {
     let _one = crate::check::gpu();
-    let t = Test::new("1\n2\n3\n4\n5\n6");
-    assert_eq!(t.tall(), MAX);
-    let wheel = |dy: f32| {
-        t.h.input(RawInput::Wheel(WheelInput { at: Point::new(Px(100.0), Px(30.0)), delta: WheelDelta::Px(Point::new(Px(0.0), Px(dy))), mods: Mods::default(), phase: TouchPhase::Moved, finger: None }));
-        t.h.run_for(Duration::from_millis(40));
-    };
-    assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "写进来之后光标在末尾");
-    wheel(300.0);
-    assert_eq!(t.with(|r| r.scroll.pos()), 0.0);
-    wheel(-30.0);
-    assert_eq!(t.with(|r| r.scroll.pos()), 30.0);
-    wheel(-300.0);
-    assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "到底为止");
-    wheel(300.0);
-    t.typed("7");
-    t.rest();
-    assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "打字时光标那一行露出来");
+    // 真实时间里，首次建管线可能消耗掉大半段滚动动画的等待时间。
+    Headless::with_virtual_time(|| {
+        let t = Test::new("1\n2\n3\n4\n5\n6");
+        assert_eq!(t.tall(), MAX);
+        let wheel = |dy: f32| {
+            t.h.input(RawInput::Wheel(WheelInput { at: Point::new(Px(100.0), Px(30.0)), delta: WheelDelta::Px(Point::new(Px(0.0), Px(dy))), mods: Mods::default(), phase: TouchPhase::Moved, finger: None }));
+            t.h.run_for(Duration::from_millis(40));
+        };
+        assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "写进来之后光标在末尾");
+        wheel(300.0);
+        assert_eq!(t.with(|r| r.scroll.pos()), 0.0);
+        wheel(-30.0);
+        assert_eq!(t.with(|r| r.scroll.pos()), 30.0);
+        wheel(-300.0);
+        assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "到底为止");
+        wheel(300.0);
+        t.typed("7");
+        t.rest();
+        assert_eq!(t.with(|r| r.scroll.pos()), LH * 3.0, "打字时光标那一行露出来");
+    });
 }
 
 #[test]

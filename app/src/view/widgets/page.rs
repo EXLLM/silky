@@ -11,6 +11,15 @@ pub(in crate::view) fn page<A: 'static>(ui_family: Str, view: impl Fn(&A, &mut U
     ready(FlatView::filling(ts, setup, view), ui_family)
 }
 
+/// 移动端只为设置面板的视口附近准备字形，滚动时用着色器插值。
+pub(in crate::view) fn settings_page<A: 'static>(ui_family: Str, view: impl Fn(&A, &mut Ui<A>) + 'static, ts: &Arc<Typesetter>) -> Flat<A> {
+    if crate::MOBILE {
+        ready(FlatView::filling_interpolated(ts, setup, view), ui_family)
+    } else {
+        page(ui_family, view, ts)
+    }
+}
+
 /// 同 page，按内容定高
 pub(in crate::view) fn block<A: 'static>(ui_family: Str, view: impl Fn(&A, &mut Ui<A>) + 'static, ts: &Arc<Typesetter>) -> Flat<A> {
     ready(FlatView::new(ts, setup, view), ui_family)

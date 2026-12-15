@@ -15,6 +15,7 @@
 mod input;
 mod nodes;
 mod paint;
+mod pose;
 mod pieces;
 mod solve;
 mod state;

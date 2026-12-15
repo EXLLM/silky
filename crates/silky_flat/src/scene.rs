@@ -88,6 +88,7 @@ pub(crate) enum AuxTexture {
 
 #[derive(Clone)]
 pub(crate) struct PathItem {
+    pub hash: u64,
     /// 区域的边界（逻辑像素，见 path.rs）：画的时候平移 origin（逻辑像素）、乘 scale 到设备像素
     pub edges: std::sync::Arc<[[f32; 4]]>,
     pub origin: [f32; 2],
@@ -435,7 +436,7 @@ mod tests {
 
     #[test]
     fn children_go_into_their_slots_with_indices_moved() {
-        let path = |instance| PathItem { edges: Arc::new([]), origin: [0.0; 2], scale: 1.0, bounds: [0; 4], instance };
+        let path = |instance| PathItem { hash: 0, edges: Arc::new([]), origin: [0.0; 2], scale: 1.0, bounds: [0; 4], instance };
         let mut parent = scene(&[(quad([1.0; 4], 0.5), AuxTexture::None)]);
         parent.leave_child_slot();
         let after = parent.push(quad([2.0; 4], 0.5), AuxTexture::PathAtlas);

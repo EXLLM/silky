@@ -4,7 +4,7 @@
 //! 这一步在界面线程上，又拦不住。这里在后台读出各字体族的字符覆盖表（只读 cmap，几毫秒），整形之前查表，
 //! 只把真有这个字的那一个族放进字体库。谁都没有的字（未分配的码位）不必扫一遍所有字体，照常画缺字方框
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
 
@@ -32,8 +32,9 @@ pub(crate) struct Reserve {
     by_name: HashMap<String, usize>,
     names: Vec<String>,
     covers: Arc<OnceLock<Vec<Cover>>>,
-    /// 查过的字：每个字只查一次
+    /// 查过的字：每个字只查一次（有界队列淘汰，避免整表清空）
     seen: HashSet<char>,
+    seen_order: VecDeque<char>,
 }
 
 /// 不占版面、自己没有字形也不算缺字的字符：不值得为它们放一个字体进来
@@ -121,7 +122,7 @@ impl Reserve {
                 }
             }
         }
-        Self { groups, by_name, names, covers, seen: HashSet::new() }
+        Self { groups, by_name, names, covers, seen: HashSet::new(), seen_order: VecDeque::new() }
     }
 
     /// 所有字体族的名字，包括还没放进字体库的
@@ -146,9 +147,18 @@ impl Reserve {
 
     /// 整形之前调用：text 里字体库现有的字体都没有的字，把有它的族放进来。handled 为不必查的字（已经指定了字体）
     pub(crate) fn cover_text(&mut self, text: &str, fs: &mut FontSystem, fallback: &dyn Fallback, handled: impl Fn(char) -> bool) {
+        const SEEN_CAP: usize = 4096;
         for c in text.chars() {
-            if !c.is_ascii() && !handled(c) && !invisible(c) && self.seen.insert(c) {
-                self.cover_char(c, fs, fallback);
+            if !c.is_ascii() && !invisible(c) && self.seen.insert(c) {
+                if self.seen_order.len() >= SEEN_CAP
+                    && let Some(old) = self.seen_order.pop_front()
+                {
+                    self.seen.remove(&old);
+                }
+                self.seen_order.push_back(c);
+                if !handled(c) {
+                    self.cover_char(c, fs, fallback);
+                }
             }
         }
     }
@@ -163,11 +173,13 @@ impl Reserve {
         }
         // 这种文字的回退表里有的优先，其次不是等宽的（等宽字体把连写的文字拉成一格一格的）
         let script = unicode_script::UnicodeScript::script(&c);
-        let locale = fs.locale().to_owned();
-        let preferred = fallback.script_fallback(script, &locale).iter().find_map(|name| {
-            let group = *self.by_name.get(&name.to_lowercase())?;
-            covers.iter().any(|e| e.group == group && e.has(code)).then_some(group)
-        });
+        let preferred = {
+            let locale = fs.locale();
+            fallback.script_fallback(script, locale).iter().find_map(|name| {
+                let group = *self.by_name.get(&name.to_lowercase())?;
+                covers.iter().any(|e| e.group == group && e.has(code)).then_some(group)
+            })
+        };
         let pick = preferred.or_else(|| owners.clone().find(|e| !e.mono).map(|e| e.group)).or_else(|| owners.clone().next().map(|e| e.group));
         if let Some(group) = pick {
             self.adopt_group(group, fs);

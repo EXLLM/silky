@@ -44,7 +44,7 @@ pub fn launch(rt: &mut Rt) {
         title: (!MOBILE).then(|| "Silky Chat".into()),
         app_id: Some("silky-ai-chat".into()),
         min_size: (!MOBILE).then(|| Size::new(Px(460.0), Px(360.0))),
-        background: hex_rgb(0xffffff),
+        background: theme::current_theme().bg.into(),
         ..Default::default()
     };
 

@@ -10,7 +10,7 @@ use widgets::blur;
 use silky_flat::*;
 
 use crate::ai::backend::Backend;
-use crate::data::store::Store;
+use crate::data::store::{Settings, Store};
 
 use crate::data::store::BgPage;
 use chat::avatars::Avatars;
@@ -245,14 +245,21 @@ impl ChatRoot {
             w.chat.save_now(&mut w.store);
             w.store.write_now();
         });
-        let post = fx.post();
-        fx.spawn(async move {
-            silky_flat::Timer::after(WARM_SETTINGS_AFTER).await;
-            post.send(|w: &mut Self, _| w.warm_settings = true);
-            silky_flat::Timer::after(WARM_HISTORY_AFTER).await;
-            post.send(|w: &mut Self, _| w.warm_history = true);
-        })
-        .detach();
+        {
+            // 两侧错开预热，手机上只在前台做，避免恢复时集中补画。
+            let post = fx.post();
+            fx.spawn(async move {
+                silky_flat::Timer::after(WARM_SETTINGS_AFTER).await;
+                post.send(|w: &mut Self, fx| {
+                    w.warm_settings = !crate::MOBILE || fx.pane().is_active();
+                });
+                silky_flat::Timer::after(WARM_HISTORY_AFTER).await;
+                post.send(|w: &mut Self, fx| {
+                    w.warm_history = !crate::MOBILE || fx.pane().is_active();
+                });
+            })
+            .detach();
+        }
         let page_look = store.settings.page;
         let drawer_focus = FocusKey::new();
         let [flat, bar_flat, vn_flat] = [shell::view, shell::bar, shell::vn_buttons].map(|f: fn(&Self, &mut silky_flat::Ui<Self>)| super::widgets::page(ui_family.clone(), f, &ts));
@@ -326,6 +333,25 @@ impl ChatRoot {
 }
 
 impl ChatRoot {
+    /// 滑块每次移动都预览，松手时保存。长拖动或手势中断时也会定期保存最近的值。
+    pub(in crate::view) fn drag_appearance<T: Clone + PartialEq>(
+        store: &mut Store,
+        fx: &Fx<Self>,
+        phase: DragPhase,
+        section: impl FnOnce(&mut Settings) -> &mut T,
+        edit: impl FnOnce(&mut T),
+    ) {
+        if phase == DragPhase::End {
+            store.save_staged_settings();
+        } else if store.stage_section(section, edit) {
+            let post = fx.post();
+            fx.spawn(async move {
+                Timer::after(std::time::Duration::from_millis(500)).await;
+                post.send(|w: &mut Self, _| w.store.save_staged_settings());
+            }).detach();
+        }
+    }
+
     /// 退出前收尾：回复还在流式输出时，已收到的部分先定稿保存（回复只在结束时落盘，不先保存就只留下了提问）；
     /// 再等排队中的写盘完成。可重复调用
     pub(in crate::view) fn save_before_exit(&mut self, fx: &mut Fx<Self>) {

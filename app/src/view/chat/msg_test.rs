@@ -641,6 +641,36 @@ fn wheel_scroll_frames_only_move() {
     assert!(frames >= 20 && rewrites * 2 < frames, "{frames} 帧里有 {rewrites} 帧整个重写");
 }
 
+#[test]
+fn touch_pan_samples_reuse_the_message_table() {
+    Headless::with_virtual_time(|| {
+        let messages = (0..48).map(|i| said(StoredRole::User, &format!("消息 {i}"))).collect();
+        let t = Test::new(1.0, (320.0, H), messages, |s| s.profile.show = false);
+        t.scroll(0.5);
+        let [x, y, w, h] = t.look(|c| c.shared.area.get());
+        let at = Point::new(Px(x + w * 0.5), Px(y + h * 0.5));
+        let pan = |phase, dy| {
+            t.h.input(RawInput::Wheel(WheelInput {
+                at, phase, delta: WheelDelta::Px(Point::new(Px(0.0), Px(dy))), mods: Mods::default(), finger: Some(at),
+            }));
+            t.run(8);
+        };
+        let before = t.look(|c| c.scroll.borrow().offset_px());
+        pan(TouchPhase::Started, 0.0);
+        let mut last = t.look(|c| c.last_full);
+        let mut rewrites = 0;
+        for _ in 0..32 {
+            pan(TouchPhase::Moved, -2.0);
+            let next = t.look(|c| c.last_full);
+            rewrites += usize::from(next != last);
+            last = next;
+        }
+        assert!(t.look(|c| c.scroll.borrow().offset_px()) > before + 40.0);
+        assert!(rewrites < 8, "32 次触摸滚动重写了 {rewrites} 次");
+        pan(TouchPhase::Ended, 0.0);
+    });
+}
+
 /// 流式输出：一段段追加，结束后不再流式、内容完整，然后安静下来
 #[test]
 fn streaming_reply() {
@@ -767,6 +797,44 @@ fn copy_keeps_the_code_block() {
     assert_eq!(got.as_deref(), Some(MD), "复制下来的是整条的原文");
 }
 
+#[test]
+fn narrow_toolbar_scrolls_sideways_and_keeps_delete_feedback() {
+    Headless::with_virtual_time(|| {
+        let t = Test::new(1.0, (320.0, H), vec![said(StoredRole::User, "问题"), said(StoredRole::Assistant, "回复")], |_| {});
+        let swipe = |(x, y), dx| {
+            let start = Point::new(Px(x), Px(y));
+            for (phase, delta) in [(TouchPhase::Started, 0.0), (TouchPhase::Moved, dx), (TouchPhase::Ended, 0.0)] {
+                t.h.input(RawInput::Wheel(WheelInput {
+                    at: start, phase, delta: WheelDelta::Px(Point::new(Px(delta), Px(0.0))), mods: Mods::default(), finger: Some(start),
+                }));
+                t.run(16);
+            }
+        };
+        t.with(|c, _, _| c.actions.toggle(c.messages[0].id));
+        t.run(1500);
+        assert!(rect(&t, "复制").is_none());
+        swipe(at(&t, "删除"), 280.0);
+        assert!(rect(&t, "复制").is_some());
+
+        let id = t.with(|c, _, _| {
+            let id = c.messages[1].id;
+            c.actions.toggle(id);
+            id
+        });
+        t.run(1500);
+        assert!(rect(&t, "删除").is_none());
+        let before = t.look(|c| c.scroll.borrow().offset_px());
+        swipe(at(&t, "复制"), -280.0);
+        assert_eq!(t.look(|c| c.scroll.borrow().offset_px()), before);
+        let (x, y) = at(&t, "删除");
+        t.h.click(x, y);
+        t.run(160);
+        assert!(rect(&t, "删除中…").is_some());
+        t.run(3200);
+        assert!(t.look(|c| c.index_of(id).is_none()));
+    });
+}
+
 /// 工具栏的按钮：光划到哪个按钮，哪个按钮的字就变色；移开工具栏就熄灭。光只是路过消息不会把工具栏拉出来
 #[test]
 fn toolbar_buttons_light_up_under_the_pointer() {
@@ -793,6 +861,54 @@ fn toolbar_buttons_light_up_under_the_pointer() {
     t.run(100);
     assert_eq!(t.look(|c| c.action_hover), None, "移出工具栏：熄灭");
     assert!(bar(&t, 1).0, "移开不收起，收起要点外面或再右键");
+}
+
+#[test]
+fn reply_color_stays_and_highlight_clears_when_toolbar_is_clicked() {
+    Headless::with_virtual_time(|| {
+        let mut page = PageSettings::default();
+        page.bar_glass = false;
+        page.colors.toolbar_bar = crate::data::store::BoxStyle::of(hex_rgb(0xff00ff).into());
+        crate::theme::set_look(page, false);
+        let t = Test::new(1.0, (W, H), chat(), |_| {});
+        show(&t, 0);
+        let reply_fill = || {
+            let (x, y) = t.look(|c| c.messages[1].box_origin.get());
+            let (w, pixels) = t.shot().expect("回复框截图");
+            let i = ((y as usize + 14) * w as usize + x as usize + 8) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let highlight_pixels = || {
+            let (_, pixels) = t.shot().expect("亮条截图");
+            pixels.chunks_exact(4).filter(|p| p[0] > 235 && p[1] < 175 && p[2] > 235).count()
+        };
+        let before = reply_fill();
+        let (x, y) = in_msg(&t, 1, REPLY_AT, BUBBLE_AT);
+        tap(&t, Button::Right, true, x, y);
+        tap(&t, Button::Right, false, x, y);
+        t.run(900);
+        let opened = reply_fill();
+        assert!(before.into_iter().zip(opened).all(|(a, b)| a.abs_diff(b) <= 2), "展开前后回复框底色 {before:?} → {opened:?}");
+
+        let (x, y) = at(&t, "复制");
+        t.h.mouse_move(x, y);
+        t.run(32);
+        let entering = highlight_pixels();
+        t.run(300);
+        let ready = highlight_pixels();
+        assert!(entering < ready && ready > 0, "亮条从局部展开 {entering} → {ready}");
+
+        t.h.click(x, y);
+        t.run(48);
+        let fading = highlight_pixels();
+        assert!(fading < ready, "点下后亮条开始淡出 {ready} → {fading}");
+        t.run(80);
+        assert_eq!(highlight_pixels(), 0, "淡出结束后亮条消失");
+        let clicked = reply_fill();
+        assert!(opened.into_iter().zip(clicked).all(|(a, b)| a.abs_diff(b) <= 2), "点下前后回复框底色 {opened:?} → {clicked:?}");
+        t.run(2200);
+        assert_eq!(highlight_pixels(), 0, "工具栏收完后亮条消失");
+    });
 }
 
 /// 附件卡片：能看的（PDF、文本）点开就去读；别的（zip）点了没有反应。读不到的文件在消息上注明
@@ -1026,4 +1142,38 @@ fn pinned_list_closes_up_continuously_from_above() {
     assert!(ys.windows(2).all(|w| w[1] >= w[0] - 1e-3), "只往下补：{ys:?}");
     let stalls = (first..=last).filter(|k| !moved.contains(k)).count();
     assert!(last - first > 30 && stalls == 0, "补位途中有 {stalls} 帧没动：{ys:?}");
+}
+
+/// 离屏 120 Hz，记录每个有出帧的刷新周期在主机上的耗时（不含等待 GPU 完成）。
+#[test]
+#[ignore]
+fn streaming_frame_cost() {
+    Headless::with_virtual_time(|| {
+        let period = Duration::from_secs_f64(1.0 / 120.0);
+        let t = Test::with_refresh(1.0, (W, H), chat(), period, |_| {});
+        let id = fresh_id();
+        let i = t.with(|c, _, _| {
+            c.messages.push(Message::streaming(id, Role::Assistant));
+            c.messages.len() - 1
+        });
+        let mut samples = Vec::new();
+        let mut expected = String::new();
+        for frame in 0..360 {
+            let start = std::time::Instant::now();
+            if frame % 12 == 0 {
+                let chunk = ["一段**说明**。\n\n", "- 示例\n\n", "```rs\n", "f();\n", "```\n\n"][frame / 12 % 5];
+                assert!(t.with(|c, store, fx| c.push_reply(i, id, chunk, store, fx)));
+                expected.push_str(chunk);
+            }
+            if t.h.run_for(period) == 1 && frame >= 60 {
+                samples.push(start.elapsed());
+            }
+        }
+        assert_eq!(t.look(|c| c.messages[i].text.clone()), expected);
+        samples.sort_unstable();
+        let n = samples.len();
+        assert!(n > 0);
+        let over = samples.iter().filter(|&&d| d > period).count();
+        println!("frames={n} p50={:?} p95={:?} over_budget={over}", samples[n / 2], samples[n * 95 / 100]);
+    });
 }

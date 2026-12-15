@@ -29,6 +29,7 @@ fn is_font_file(path: &Path) -> bool {
 /// 系统字体配置里的字体文件（去重，按清单的顺序）
 fn system_font_files() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     // SAFETY: API 29 起都有（最低支持的版本）；每个 AFont 用完即关，迭代器最后关掉。路径在 AFont 关掉之前复制出来
     unsafe {
         let it = ndk::ASystemFontIterator_open();
@@ -43,7 +44,7 @@ fn system_font_files() -> Vec<PathBuf> {
             let raw = ndk::AFont_getFontFilePath(font);
             if !raw.is_null() {
                 let path = PathBuf::from(CStr::from_ptr(raw).to_string_lossy().into_owned());
-                if !out.contains(&path) {
+                if seen.insert(path.clone()) {
                     out.push(path);
                 }
             }
@@ -104,14 +105,13 @@ pub(crate) fn sources(locale: &str) -> FontSources {
         Arc::new(move |font: &[u8], glyph: u32, size_px: f32| -> Option<RasterizedGlyph> {
             let (_, path) = colr.iter().find(|(at, _)| *at == font.as_ptr() as usize)?;
             let (left, top, w, h, argb) = super::platform::java()?.rasterize_emoji(path, glyph, size_px)?;
-            // Java 的 ARGB（非预乘）→ RGBA；位图原点在基线上的字形原点，top 向下为正
-            let data = argb
-                .iter()
-                .flat_map(|&c| {
-                    let c = c as u32;
-                    [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]
-                })
-                .collect();
+            // Java 的 ARGB（非预乘）→ RGBA；前 4 个元素为包围盒，之后为像素
+            let pixels = &argb[4..];
+            let mut data = Vec::with_capacity(pixels.len() * 4);
+            for &c in pixels {
+                let c = c as u32;
+                data.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]);
+            }
             Some(RasterizedGlyph { left, top: -top, width: w as u32, height: h as u32, data, color: true })
         }) as crate::typeset::EmojiRasterizer
     });

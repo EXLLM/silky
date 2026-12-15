@@ -280,6 +280,29 @@ fn exercise(dims: (f32, f32)) {
     assert!(t.settle(), "收走之后不再要帧");
 }
 
+#[test]
+fn narrow_glass_shapes_capture_touch_and_drag_vertically() {
+    let t = Test::new(NARROW);
+    if !glass_supported() {
+        return;
+    }
+    t.open();
+    t.flip_toggle("启用", 0, |g| g.enabled);
+    assert!(t.settle());
+    let (w, h, _) = t.look(|p| p.room);
+    let bounds = |i: usize| t.look(|p| shape_box(stage_of(w, h), i, p.shapes[i], w));
+    for i in 0..SHAPES.len() {
+        let b = bounds(i);
+        assert!(t.h.touch_holds(Point::new(b.x + b.width * 0.5, b.y + b.height * 0.5)));
+    }
+    assert!(!t.h.touch_holds(Point::new(Px(w * 0.5), Px(h * 0.75))));
+    let b = bounds(0);
+    let (x, y) = ((b.x + b.width * 0.5).0, (b.y + b.height * 0.5).0);
+    t.drag((x, y), (x, y + 80.0));
+    assert!((bounds(0).y.0 - b.y.0 - 80.0).abs() < 2.0);
+    assert!(t.look(|p| p.drag.is_none()));
+}
+
 /// 按住一块玻璃拖到别处：它跟着光标走（整块留在舞台里），松手就停在那里
 #[test]
 fn shapes_follow_the_pointer() {

@@ -4,10 +4,11 @@
 //! 画过的块留在贴图里，下一帧还是这几样就直接用，不切边、不上传、不开渲染通道。贴图放不下时先放掉这一帧没用到的，
 //! 再不够就加倍重来
 //!
-//! 曲线在 CPU 上拆成折线、按行切好才交给着色器，不把二次、三次曲线原样交给它逐像素求（GPU 矢量轮廓）：
-//! 直线段在一行里的覆盖率是闭式的（path.wgsl 的 ramp_mean），曲线要逐像素解根，f32 下难做到一样准；
-//! 图标的块又按缩放和相位缓存着，切边只在第一次。每帧形状都在变的（水波）每帧都要重新切边、上传，
-//! 等它们真成了瓶颈再把曲线挪进着色器
+//! 曲线在 CPU 上拆成折线。稀疏路径按行切好上传，其余路径上传原始边，
+//! 小块直接积分，大块先在 GPU 上为每行的 16 像素块筛选相交的边。
+
+mod segments;
+use segments::Segments;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use etagere::{size2, AllocId, AtlasAllocator};
 use silky_shader::{wgsl, Hot, Wgsl};
 
 use crate::fast_hash::FastMap;
-use crate::flat::edges_hash;
+
 use crate::scene::Scene;
 
 static PATH: Wgsl = wgsl!("src/renderer/path.wgsl");
@@ -69,12 +70,17 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu:
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
+    render_pipeline(device, Some(&layout), format, &module, "fs_rows")
+}
+
+fn render_pipeline(device: &wgpu::Device, layout: Option<&wgpu::PipelineLayout>, format: wgpu::TextureFormat,
+                   module: &wgpu::ShaderModule, fragment: &str) -> wgpu::RenderPipeline {
     let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("path_raster"),
-        layout: Some(&layout),
+        layout,
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some("vs_path"),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<PathTile>() as u64,
@@ -84,8 +90,8 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu:
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_path"),
+            module,
+            entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             compilation_options: Default::default(),
         }),
@@ -131,6 +137,7 @@ struct Data {
 }
 
 pub(super) struct PathCache {
+    segments: Option<Segments>,
     pipeline: Hot<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
@@ -139,6 +146,8 @@ pub(super) struct PathCache {
     data: Option<Data>,
     tile_buf: Option<wgpu::Buffer>,
     frame: u64,
+    queries: u64,
+    visited: FastMap<usize, ()>,
     /// 这一帧有块让出来另作他用了：同样的 uv 不再是同样的内容（见 damage.rs）
     reused: bool,
     texels: Vec<[u32; 4]>,
@@ -170,7 +179,7 @@ impl PathCache {
         })
     }
 
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> Self {
         let layout = Self::layout(device);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("path_globals"),
@@ -179,10 +188,11 @@ impl PathCache {
             mapped_at_creation: false,
         });
         let pipeline = Hot::new(device, || pipeline(device, &layout, format));
-        Self { pipeline, layout, format, globals, atlas: None, data: None, tile_buf: None, frame: 0, reused: false, texels: Vec::new(), tiles: Vec::new(), cursor: Vec::new() }
+        Self { segments: Segments::new(device, adapter), pipeline, layout, format, globals, atlas: None, data: None, tile_buf: None, frame: 0, queries: 0, visited: FastMap::default(), reused: false, texels: Vec::new(), tiles: Vec::new(), cursor: Vec::new() }
     }
 
     pub fn refresh(&mut self, device: &wgpu::Device) {
+        if let Some(gpu) = &mut self.segments { gpu.refresh(device, self.format); }
         self.pipeline.refresh(device, || pipeline(device, &self.layout, self.format));
     }
 
@@ -195,9 +205,11 @@ impl PathCache {
         self.atlas = None;
         self.data = None;
         self.tile_buf = None;
+        if let Some(gpu) = &mut self.segments { gpu.trim(); }
         self.texels = Vec::new();
         self.tiles = Vec::new();
         self.cursor = Vec::new();
+        self.visited = FastMap::default();
     }
 
     /// 上次问到现在，有没有块让出来另作他用
@@ -214,7 +226,8 @@ impl PathCache {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                    | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
             })
             .create_view(&Default::default());
@@ -232,6 +245,8 @@ impl PathCache {
         if scene.paths.is_empty() && scene.flats.iter().all(|f| f.layer.borrow().paths.is_empty()) {
             return;
         }
+        let start = super::profile::work_start();
+        self.queries = 0;
         self.frame += 1;
         let max = device.limits().max_texture_dimension_2d;
         if self.atlas.is_none() {
@@ -239,6 +254,22 @@ impl PathCache {
         }
         self.texels.clear();
         self.tiles.clear();
+        if let Some(gpu) = &mut self.segments { gpu.clear(); }
+        // 定期清理长时间未使用的路径条目，避免等到满图集才淘汰并触发全屏重绘
+        if self.frame.is_multiple_of(64)
+            && let Some(a) = self.atlas.as_mut()
+            && a.entries.len() > 64
+        {
+            let frame = self.frame;
+            let alloc = &mut a.alloc;
+            a.entries.retain(|_, e| {
+                let keep = frame.saturating_sub(e.used) <= 120;
+                if !keep {
+                    alloc.deallocate(e.id);
+                }
+                keep
+            });
+        }
         // 放不下：先放掉这一帧没用到的再试；还不够就把贴图加倍，从头来（已经回填的 uv 全部重填）
         let mut evicted = false;
         loop {
@@ -269,24 +300,34 @@ impl PathCache {
                     self.atlas = Some(self.new_atlas(device, queue, aux_layout, (size * 2).min(max)));
                     self.texels.clear();
                     self.tiles.clear();
+                    if let Some(gpu) = &mut self.segments { gpu.clear(); }
                 }
             }
         }
+        let rows = self.tiles.len();
         self.raster(device, queue, encoder, max, scene);
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            let (direct, bins) = self.segments.as_ref().map_or((0, 0), Segments::counts);
+            super::profile::paths(self.queries, rows, direct, bins, elapsed);
+        }
     }
 
     /// 逐条找块；新的排进贴图、切好边。放不下时返回 Err（已经排好的留着）
     fn place(&mut self, scene: &mut Scene, max: u32) -> Result<(), ()> {
         for p in &scene.paths {
             let Some(inst) = scene.instances.get_mut(p.instance as usize) else { continue };
-            match self.find(&p.edges, edges_hash(&p.edges), p.origin, p.scale, p.bounds, max)? {
+            match self.find(&p.edges, p.hash, p.origin, p.scale, p.bounds, max)? {
                 Some(uv) => inst.uv = uv.map(|v| v as f32),
                 None => inst.clip = [0.0; 4],
             }
         }
         // 平表界面的：一层常分成几段画，头一段时一起办了
-        for (n, f) in scene.flats.iter().enumerate() {
-            if scene.flats[..n].iter().any(|g| Rc::ptr_eq(&g.layer, &f.layer)) {
+        self.visited.clear();
+        let mut last = None;
+        for f in &scene.flats {
+            let key = Rc::as_ptr(&f.layer) as usize;
+            if last.replace(key) == Some(key) || self.visited.insert(key, ()).is_some() {
                 continue;
             }
             let mut layer = f.layer.borrow_mut();
@@ -310,6 +351,7 @@ impl PathCache {
         if bw <= 0 || bh <= 0 || bw >= max as i32 || bh >= max as i32 {
             return Ok(None);
         }
+        self.queries += 1;
         let (tx, ty) = (bx as f32, by as f32);
         // 相位按 1/1024 像素归并：同一个图标换个整像素位置时，浮点误差不该让它重画一遍
         let phase = [ox * s - tx, oy * s - ty].map(|v| (v * 1024.0).round() / 1024.0);
@@ -330,9 +372,12 @@ impl PathCache {
                 let at = [got.rectangle.min.x as u32, got.rectangle.min.y as u32];
                 a.entries.insert(shape, Entry { edges: edges.clone(), id: got.id, at, used: self.frame });
                 let local = |e: &[f32; 4]| [e[0] * s + phase[0], e[1] * s + phase[1], e[2] * s + phase[0], e[3] * s + phase[1]];
-                slice_rows(edges, local, bh as usize, &mut self.texels, &mut self.cursor, |head| {
-                    self.tiles.push(PathTile { rect: [at[0] as f32, at[1] as f32, bw as f32, bh as f32], head });
-                });
+                let rect = [at[0] as f32, at[1] as f32, bw as f32, bh as f32];
+                if !self.segments.as_mut().is_some_and(|gpu| gpu.push(rect, edges, local)) {
+                    slice_rows(edges, local, bh as usize, &mut self.texels, &mut self.cursor, |head| {
+                        self.tiles.push(PathTile { rect, head });
+                    });
+                }
                 at
             }
         };
@@ -341,7 +386,7 @@ impl PathCache {
 
     /// 把新的块画进贴图
     fn raster(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, max: u32, scene: &mut Scene) {
-        if self.tiles.is_empty() {
+        if self.tiles.is_empty() && self.segments.as_ref().is_none_or(|gpu| gpu.tiles().is_empty()) {
             return;
         }
         let rows = (self.texels.len() as u32).div_ceil(PATH_DATA_WIDTH);
@@ -353,6 +398,45 @@ impl PathCache {
             self.reused = true;
             return;
         }
+        if rows != 0 { self.upload_rows(device, queue, rows, max); }
+        let row_tiles = self.tiles.len() as u32;
+        if let Some(gpu) = &mut self.segments {
+            gpu.prepare(device, queue, encoder, &self.globals, self.format);
+            self.tiles.extend_from_slice(gpu.tiles());
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.tiles);
+        if self.tile_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            self.tile_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("path_tiles"),
+                size: (bytes.len() as u64).next_power_of_two().max(1024),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buf = self.tile_buf.as_ref().expect("建好了");
+        queue.write_buffer(buf, 0, bytes);
+        let atlas = self.atlas.as_mut().expect("建好了");
+        let load = if std::mem::take(&mut atlas.fresh) { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("paths"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &atlas.view,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                depth_slice: None,
+            })],
+            ..Default::default()
+        });
+        pass.set_vertex_buffer(0, buf.slice(..bytes.len() as u64));
+        if row_tiles != 0 {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.data.as_ref().unwrap().group, &[]);
+            pass.draw(0..4, 0..row_tiles);
+        }
+        if let Some(gpu) = &self.segments { gpu.draw(&mut pass, row_tiles); }
+    }
+
+    fn upload_rows(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rows: u32, max: u32) {
         self.texels.resize((rows * PATH_DATA_WIDTH) as usize, [0; 4]);
         if self.data.as_ref().is_none_or(|d| d.rows < rows) {
             let cap = rows.next_power_of_two().max(8).min(max);
@@ -384,33 +468,6 @@ impl PathCache {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(PATH_DATA_WIDTH * 16), rows_per_image: None },
             wgpu::Extent3d { width: PATH_DATA_WIDTH, height: rows, depth_or_array_layers: 1 },
         );
-        let bytes: &[u8] = bytemuck::cast_slice(&self.tiles);
-        if self.tile_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
-            self.tile_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("path_tiles"),
-                size: (bytes.len() as u64).next_power_of_two().max(1024),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        let buf = self.tile_buf.as_ref().expect("建好了");
-        queue.write_buffer(buf, 0, bytes);
-        let atlas = self.atlas.as_mut().expect("建好了");
-        let load = if std::mem::take(&mut atlas.fresh) { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("paths"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &atlas.view,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &data.group, &[]);
-        pass.set_vertex_buffer(0, buf.slice(..bytes.len() as u64));
-        pass.draw(0..4, 0..self.tiles.len() as u32);
     }
 }
 
@@ -453,3 +510,6 @@ fn slice_rows(edges: &[[f32; 4]], local: impl Fn(&[f32; 4]) -> [f32; 4], rows: u
     }
     done(head as u32);
 }
+
+#[cfg(test)]
+mod segment_tests;

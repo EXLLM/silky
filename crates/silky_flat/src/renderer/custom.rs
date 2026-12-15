@@ -87,6 +87,9 @@ impl PrimitiveInfo {
 
     /// 看得见的部分（被裁切区与窗口裁过）
     pub fn visible_rect(&self) -> Option<[u32; 4]> {
+        if self.opacity <= 0.0 {
+            return None;
+        }
         self.pixel_rect(self.bounds.intersect(&self.clip))
     }
 }
@@ -194,7 +197,7 @@ pub(crate) fn texture_generation() -> u64 {
 /// 按（uniform 缓冲，纹理视图）留着的绑定组：这两样不变时每帧都能接着用
 #[derive(Default)]
 pub struct BindCache {
-    entries: Vec<(wgpu::Buffer, Vec<wgpu::TextureView>, wgpu::BindGroup)>,
+    entries: Vec<(wgpu::Buffer, smallvec::SmallVec<[wgpu::TextureView; 4]>, wgpu::BindGroup)>,
     generation: u64,
 }
 
@@ -216,9 +219,10 @@ impl BindCache {
         }
         let same = |v: &[wgpu::TextureView]| v.len() == views.len() && v.iter().zip(views).all(|(a, b)| a == *b);
         if let Some(i) = self.entries.iter().position(|(b, v, _)| b == buffer && same(v)) {
-            let entry = self.entries.remove(i);
-            let group = entry.2.clone();
-            self.entries.push(entry);
+            let group = self.entries[i].2.clone();
+            if i + 1 != self.entries.len() {
+                self.entries[i..].rotate_left(1);
+            }
             return group;
         }
         if self.entries.len() >= Self::MAX {
@@ -266,11 +270,16 @@ impl<const N: usize> ScratchTextures<N> {
         });
         let view = texture.create_view(&Default::default());
         // 新的这张盖得住的，留着也用不上
+        let mut evicted = false;
         for slot in &mut self.slots {
-            slot.take_if(|(t, _)| t.width() <= texture.width() && t.height() <= texture.height());
+            if slot.take_if(|(t, _)| t.width() <= texture.width() && t.height() <= texture.height()).is_some() {
+                evicted = true;
+            }
         }
         self.slots[k] = Some((texture.clone(), view.clone()));
-        textures_replaced();
+        if evicted {
+            textures_replaced();
+        }
         (texture, view)
     }
 

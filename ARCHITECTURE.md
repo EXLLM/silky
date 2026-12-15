@@ -35,12 +35,12 @@
 
 #### 液态玻璃着色器核心函数
 
-- **`scene()` C² 平滑并集** (L117-201)：黑塞矩阵修正项 `- (s/k)·ΔgΔgᵀ` 消除鞍点伪影；`Field { d, g, h, m }` 完整微分几何。
-- **`refracted()` 各向异性足迹 + 光谱积分** (L519-611)：雅可比矩阵 `J_refr` 动态确定采样半径；3-12 样本自适应 (倒角陡坡最多 15 纹素)；65 波段光谱表 `t_spectrum` 差分查询。
-- **`caustic()` 一维通量折叠** (L728-799)：梯度流线积分 `lit`；笔形核 `penumbra` 解析卷积；`min(lit,1)` 截断外部焦散，`drop_shadow` 处理外部阴影。
-- **`irradiance()` 渐近光线传输** (L861-918)：逐梯度线积分；缝隙处理 `seam` 避免能量泄漏；`bead = x²(3-2x)` 小玻璃焦散平滑淡化。
-- **`clarity()` 10 样本 Vogel 螺旋泊松圆盘** (L321-348)：`r = sqrt((i+0.5)/10)*26`、`a = i*2.39996323`；Weber-Fechner 软截断 `soft_cap`，WCAG AA 4.5:1 保底。
-- **`water_row()` / `bspline_w/d/s()` 三次 B 样条水面** (L350-430)：高度/一阶/二阶导数 C² 连续；波纹法线 `ripple()` 驱动折射/焦散动态变化。
+- **`scene()` C² 平滑并集** (L184)：黑塞矩阵修正项 `- (s/k)·ΔgΔgᵀ` 消除鞍点伪影；`Field { d, g, h, m }` 完整微分几何。
+- **`refracted()` 各向异性足迹 + 光谱积分** (L644)：雅可比矩阵 `J_refr` 动态确定采样半径；3-12 样本自适应 (倒角陡坡最多 15 纹素)；65 波段光谱表 `t_spectrum` 差分查询。
+- **`caustic()` 一维通量折叠** (L435)：梯度流线积分 `lit`；笔形核 `penumbra` 解析卷积；`min(lit,1)` 截断外部焦散，`drop_shadow` 处理外部阴影。
+- **`irradiance()` 渐近光线传输** (L937)：逐梯度线积分；缝隙处理 `seam` 避免能量泄漏；`bead = x²(3-2x)` 小玻璃焦散平滑淡化。
+- **`clarity()` 10 样本 Vogel 螺旋泊松圆盘** (L326)：`r = sqrt((i+0.5)/10)*26`、`a = i*2.39996323`；Weber-Fechner 软截断 `soft_cap`，WCAG AA 4.5:1 保底。
+- **`water_row()` / `bspline_w/d/s()` 三次 B 样条水面** (L375)：高度/一阶/二阶导数 C² 连续；波纹法线 `ripple()` 驱动折射/焦散动态变化。
 
 #### 光学玻璃：真三维实体光路与三源统一布光
 
@@ -277,7 +277,7 @@ $$L(\mathbf{x}, \omega) = \int_0^\infty T(\mathbf{x}, \mathbf{x}+s\omega) \cdot 
 
 - **双渲染后端与 SWAR 软光栅内核 (`raster.rs` vs `gpu.rs`)**：除了基于 wgpu 的现代 GPU 管线（单层打包 4 组动态遮罩、三线性过滤 Mipmap、顺时针背面剔除）外，自主研发了一套高性能纯 CPU 软件光栅化渲染器。采用定点数亚像素边函数扫描结合 Top-Left 规则；预乘 RGBA8 像素在 32 位寄存器内运用位掩码并行执行**两通道买法（SWAR：R/B 与 G/A 配对，掩码 `0x00ff00ff`）**；采用动态细条切块任务池（`BAND_ROWS = 32`），**由 `Mutex` 保护的工作窃取队列** 分配任务（非无锁）；从前到后渲染配合不透明像素提前跳过；贴图首级 Mipmap 执行预先反锐化（$\sigma = 0.6$，**仅修改 alpha>0 的像素，邻域加权平均**）消除双线性放大模糊；**LOD 抗抖滞后** `LOD_HOLD=0.85` 防止呼吸/眨眼时 mipmap 抖动；遮罩缓冲区饱和加法累积，着色时逐像素乘法混合。
 - **连续多体摆动动力学与反向参数映射 (`physics3.rs`, `physics.rs`)**：采用**基于位置的动力学 (PBD) / 约束投影**而非全二阶 ODE 矩阵形式：
-  - **Moc `physics.json`**：每根“毛”构建 2 点单摆。根点受输入参数 (X/Y/Angle) 加权拉拽；尖端显式积分含重力、线性阻尼 (`stiffness`) 与**长度约束投影** (Verlet 风格)。固定 `STEP=1/60s`，最多 8 子步/帧，启动 64 轮预稳定。
+  - **Cubism 3+ `physics3.json`**（`physics3.rs`）：每条设置是一串质点，第一个跟随输入、后续以定长绳相连；输入参数（头部角度、身体位置等）归一化后合成根的平移与整体倾斜，质点受重力（随倾斜转向）、惯性与风摆动，再把某节相对上一节的位移或角度写回输出参数（头发、衣摆、饰物的摇晃）。按文件帧率（缺省 60）固定步长推进，输入按剩余时间插值、输出在相邻两步之间插值，后面的设置能读到前面设置这一步写的输出（链式）。开始时按静止重力方向把各节摆好（预热稳定）。上限：`MAX_STEPS=64` 步/帧、`MAX_SETTINGS=1024`、`MAX_TOTAL_ITEMS=1<<14`、`MAX_SETUP_VALUE=1e6`。
   - **Moc3 `physics3.json`**：粒子链。根点位置与倾斜由输入参数加权合成；各粒子 `pos = prev_pos + normalized_dir * radius`，**重力随倾斜旋转**；`delay` 参数引入**时滞响应** (`delay * dt * 30` 缩放上一帧速度) 而非阻尼；距离约束通过归一化投影修正；链式耦合通过读取前序设置的输出参数实现。含 `DELAY_SCALE=30`、`AIR_RESISTANCE=5.0`、`MOVEMENT_THRESHOLD=0.001` 等工程常数。
   - 完整支持输入加权合并、输出直接测量相对顶点位移/角度、胶水缝合、混合形状约束权重、**防御性解析预算** (防 DoS)。
 - **rig `.motion3.json` 三次贝塞尔曲线段解析 (`crates/silky_rig/src/motion.rs`)**：支持 Cubism 4 规范的分段曲线格式——线性、三次贝塞尔、阶梯、反阶梯四种段类型。贝塞尔段按时间参数采样（`SAMPLE_FPS = 60`），受限模式下控制点时间不超出端点，**直接以时间比例为参数** $u = (t-t_0)/(t_1-t_0)$ 求值；非受限模式下控制点可超出端点时间范围，**采用纯二分法 (24 步) 反解参数 $u$，再代入显式 Bernstein 三次多项式** $v^3 a + 3v^2 u b + 3v u^2 c + u^3 d$ 求值 (非德卡斯特里奥)。总采样点数上限 $2^{22}$，超限时自动降低采样帧率，防止长动作内存膨胀。
@@ -289,27 +289,26 @@ $$L(\mathbf{x}, \omega) = \int_0^\infty T(\mathbf{x}, \mathbf{x}+s\omega) \cdot 
   - **嵌套层级与视口裁剪区解耦**：抽屉滑入时内部条目错峰入场的嵌套动画，顶点着色器硬算多层坐标变换极繁琐；视口软裁切带难在顶点阶段分清哪个裁切区跟内部元素走、哪个固定在视口边缘。Silky 分层结构把层内随动裁切与外层固定裁切理得清清楚楚。
   - **复杂材质自然跟随**：UI 不仅有色块，还有液态玻璃折射、背景虚化精灵、1/4 亚像素字形三次卷积采样。仅拉扯顶点这些多通道自定义管线无法正确跟随；Silky 分层动画联动整个渲染通道，玻璃和文字平移时字形轮廓自然平滑，不按整像素跳动。
   - **曲线形态通用性**：顶点着色器写死三条弹簧逻辑被固定；Silky `Motion` 接受任意按时间求值的闭式（`Fn(f64) -> Pose`），无论二阶弹簧、三次贝塞尔、错峰延迟制动还是流光扫描，均复用同一套管线。
-- **统一几何中间表示与跨版本规范转译 (`moc.rs`, `moc3.rs`, `rig.rs`)**：将 .moc 规范的大端序对象图与 .moc3 规范的小端序结构数组（SoA）段偏移表在底层透明转译为同构的运行时中间表示（`MocData` / `Rig`），无缝统一旋转仿射形变器、弯曲网格变形器（点阵内双双线性插值、点阵外**四角 6 参数仿射外推** `fx,fy,ux,uy,vx,vy`）、胶水缝合、混合形状、乘算/屏幕色混合以及基于 `pose.json`/`pose3.json` 的部件互斥渐变状态机。**Moc3 支持 v3.0–v5.3 六个版本**，字段按版本门控解析。
+- **统一几何中间表示与跨版本规范转译 (`cubism.rs` + Live2D Cubism Core)**：几何与形变全部委托 Live2D Cubism Core（`cubism.rs` 的 `csm*` FFI，链接方式见 `build.rs`）：只支持 Cubism 3 及以后（`model3.json` + `.moc3` + `.motion3.json` + `physics3.json`/`pose3.json`/`.exp3.json`），**Cubism 2 的 `model.json` + `.moc` 不再支持**（`lib.rs:1-6`）；畸形文件用 Core 的 `csmHasMocConsistency` 校验（`cubism.rs:225`），版本用 `csmGetMocVersion` 查询、超过 `csmGetLatestMocVersion` 即报错（`cubism.rs:218-222`）。**本仓库不自行解析 `.moc3`、不自行算形变**，Core 内部完成旋转仿射形变、弯曲网格变形、胶水缝合、混合形状、乘算/屏幕色混合。Rust 侧只通过 Core 取回绘制数据（`csmGetDrawable*`/`csmGetPart*`/`csmGetRenderOrders`…），并自己负责动作、表情、物理、部件切换与画法（受光、材质、遮罩、形体）以及基于 `pose3.json` 的部件互斥渐变状态机。
 
 #### `silky_rig` 设计
 
-- **Warp 外推数学** (`rig.rs:377-473`)：**双线性内插 + 四角仿射外推** 覆盖 `[-2,3]²` 区域；边界处 $C^0$ 连续、内部 $C^\infty$；`bilinear` 标志 (moc3 v3.3+) 切换网格插值模式。
+- **Warp 外推数学**：由 Cubism Core 内部完成；Rust 侧无对应实现（已查 `warp`/`弯曲`/`affine`/`fx,fy,ux,uy,vx,vy` 全部零命中）。
 
-- **混合形状约束权重** (`rig.rs:75-87`, `RBlend::at`)：交叉参数分段线性调制，**参数 A 的值控制参数 B 的混合强度**；`interp_params` 位图标记驱动参数。
+- **混合形状约束权重**：由 Cubism Core 内部完成；Rust 侧无 `RBlend::at`、无 `interp_params` 位图（已查零命中）。
 
-- **Glue 顶点吸引** (`rig.rs:906-933`, `moc3.rs:178-179`)：顶点对 (源→目标) + 关键帧强度曲线；`intensity(u)` 插值；网格缝合无缝、无爆炸。
+- **胶水缝合（Glue）**：由 Cubism Core 内部完成；Rust 侧无对应实现（已查 `glue`/`胶水`/`stitch` 于 `silky_rig/src/` 零命中），本仓库不提供顶点对强度曲线或 `intensity(u)` 插值。
 
-- **遮罩集去重** (`rig.rs:589-610`)：相同遮罩列表合并为单一 `MaskSet`，**上限 64 组**；GPU 绑定组复用，避免重复状态切换。
+- **遮罩集去重** (`rig.rs:17,20`：`MAX_MASK_MESHES=256` / `MAX_MASK_SETS=64`)：相同遮罩列表合并为单一 `MaskSet`，**上限 64 组**；GPU 绑定组复用，避免重复状态切换。
 
-- **过度绘制预算** (`rig.rs:26-29`, `946-961`)：`MAX_OVERDRAW = 32×` 视口面积；每三角形累积覆盖率和，**超预算三角形直接丢弃**，防止复杂模型 GPU 挂起。
+- **过度绘制预算** (`rig.rs:24`：`MAX_OVERDRAW=32.0`；累积与丢弃见 `rig.rs:338-346`)：`MAX_OVERDRAW = 32×` 视口面积；每三角形累积覆盖率和，**超预算三角形直接丢弃**，防止复杂模型 GPU 挂起。
 
-- **绘制序组** (`moc3.rs:182-196`, `rig.rs:966-1003`)：Moc3 专用嵌套 `OrderGroup` + `Part` 槽位；递归分配绘制序，**父部件不透明度乘法传递**，拓扑排序含环检测断环。
+- **绘制序与部件不透明度**：绘制序来自 Core 的 `csmGetRenderOrders`、部件父子关系来自 `csmGetPartParentPartIndices`（`cubism.rs` 的 `render_orders`/`part_parents`/`part_ids`/`part_opacities`）；Rust 侧在 `rig.rs:295-343` 按参数与部件不透明度算出每个网格的画布坐标、不透明度与绘制顺序，用 `MAX_OVERDRAW=32.0` 限制一帧铺设总量。**Rust 侧没有自研的嵌套 `OrderGroup`/`Part` 槽位，也没有拓扑排序与环检测**（已查 `拓扑`/`topolog`/`cycle` 零命中），这些由 Core 完成。
 
-- **参数类型门控** (`moc3.rs:701-703`)：仅 `type=1` 参数可驱动混合形状；其余类型 (旋转/平移/缩放/不透明度) 走独立管线。
+- **参数读取**：Core 的 FFI 面不含 `csmGetParameterTypes`（已核对 `cubism.rs` 全部 `csm*` 符号），本仓库也没有「仅 `type=1` 参数可驱动混合形状」的门控；Rust 侧只读取参数的值与范围（`param_ids`/`param_values`/`param_ranges`），类型语义由 Core 内部处理。
 
-- **预算化防御性解析** (`read.rs:16-23`, `charge()`)：`MAX_EXPANDED=1<<28` 字节展开上限；`MAX_DEPTH=32` 防栈溢出；嵌套数组显式拒绝；f64→f32 收窄计入预算；ID 去重 `#n` 后缀。
+- **预算化防御性解析**（`lib.rs:56-61`、`read_limited()` @ `lib.rs:97`）：按文件大小设上限，超限直接报错——`MAX_JSON_BYTES=4<<20`、`MAX_MOC_BYTES=64<<20`、`MAX_TEXTURE_BYTES=64<<20`，动作文件另有 `motion::MAX_MOTION_BYTES=16<<20`（`motion.rs:11`）；大小以实际读到的字节为准（`/proc` 下的文件报告大小为 0 却读不完），并用 `take(max+1)` 兜底。畸形 `.moc3` 由 Core 的 `csmHasMocConsistency` 校验；贴图另有 `MAX_TEXTURE_EDGE=4096`、`MAX_TEXTURES=32`、`MAX_MOTIONS=512`。
 
-- **混合形状工作量核算** (`moc.rs:37-40`)：`MAX_BLEND_WORK=1<<26`，`(vertices+32)*2^interp_params` 每帧上限，防恶意模型拖垮性能。
 
 - **GPU 管线热重载** (`gpu.rs:108,279`)：`silky_shader::Hot<Pipes>` 编辑 WGSL 即时重建，**不阻塞渲染帧**；6 管线 (3 blend × 2 cull) + 4 组遮罩 pass。
 
@@ -491,8 +490,6 @@ $$\dot{x}(t) = v\cdot C(t) - (\zeta\omega v + \omega^2 d)\cdot S(t)$$
 | **silky `respond` 临界阻尼** | **3.17** | 单次 `exp` 标量优化，**甚至快于 RK4** |
 | **silky `respond` 欠阻尼** | **8.53** | `exp` + `sincos` 硬件指令并行化 |
 | **silky `respond` 过阻尼** | **9.81** | 双特征根求值与 `exp_m1` 防大数抵消 |
-| **rune `sample` 临界阻尼（现算系数）** | 7.96 | 未做系数预缓存时现场求值 |
-| **rune `sample` 欠阻尼（现算系数）** | 17.90 | 现场求三角函数与判别式 |
 
 ##### 7. 滚动跟随的两级弹簧（max_s ω22 → pos ω16，领先 FOLLOW_LEAD，含落地）：内容一次长高 H，各帧率与 1920Hz 极限解的最大差
 
@@ -630,6 +627,8 @@ Silky `VelocityTracker`，采用**最近 $H = 0.1\text{s}$ 时间窗二次多项
 - **同批次防膨胀与停顿消能安全机制**：
   - *批处理合并*：对于时间间隔 $t_i - t_{i-1} \le \text{SAME\_TIME} = 0.5\,\text{ms}$ 的批处理事件，仅用最新位置更新上一采样槽，避免极小的 $\Delta t$ 导致速度算大。
   - *停顿防误甩*：引入 $\text{STOP\_GAP} = 40\,\text{ms}$ 判定门限。若两采样间隔大于 40ms，说明手势曾经停顿，更早的历史点被截断舍弃；若松手时刻距最新采样点已超过 40ms，表明用户在松手前已有静止驻留，`velocity_at(now)` 强制清零，避免停稳后再松手却被误判成甩动。
+- **触点轨迹无分配重采样 (`VelocityTracker::resample`)**：
+  - 当输入设备与屏幕刷新率不同频（如 60Hz 触控板或 125Hz 鼠标配合 144Hz 屏幕）时，直接取最新事件坐标会导致某些帧收到两个事件、某些帧零事件，匀速拖动时帧间位移变异系数高达 35%–118%。`resample(at)` 直接遍历环形缓冲区后缀（最近 `RESAMPLE_FIT` 秒，跳过 `STOP_GAP` 前的停顿，零堆分配）拟合直线，取 `at` 往前半个事件间隔处的轨迹值（最多外推半个间隔），将匀速拖动帧间位移变异系数压至 3%–4%，且急停时停在更接近真实手指的位置。在 `scripts/resample_probe.rs` 微基准测试中（201 个事件后连续查询 10 万次，9 轮中位数），60/120/240/1000 Hz 下的单轴计算耗时分别由 `33.25 / 47.49 / 74.49 / 189.20 ns` 降至 `16.50 / 23.83 / 38.82 / 112.67 ns`，输出与原实现逐位一致。
 
 #### 滚动物理中的即时抓取打断与闭式撞边切开
 
@@ -715,6 +714,10 @@ Silky `VelocityTracker`，采用**最近 $H = 0.1\text{s}$ 时间窗二次多项
      其速度导数为 $l'(t) = v_\perp (1 - t/T)(1 - 3t/T)$。在 $t=0$ 处初速度为 $v_\perp$（速度完全连续）；在 $t=T_{\text{side}}$ 处位移与侧向速度**双双精确归零**，在有限时间 $T$ 内使侧向漂移干净利落地贴回收拢，避免侧向振荡。
 **动态速度投影拖尾与跨平台流体融合**：
    浮层投影随瞬时速度反向动态拖拽：$\mathbf{offset}_{\text{trail}} = -\mathbf{v} \cdot 0.004$（最大 4px），展现贴地浮空惯性质感。拖入输入框时，在 $t=0.05\text{s}$ 唤醒 GPU Navier-Stokes 流体解算器注入高斯墨滴，墨团沿输入框轮廓漫开；系统文件选择器延迟至 $\text{PICK\_AFTER} = \text{MERGE\_SEC} + 50\,\text{ms}$ 弹出，避免 Windows 抢占窗口焦点或 Android 唤醒新 Activity 导致的 GPU 动画中途冻结。
+   **拉格朗日双自由度弹性形变、玻璃等面积投影与拖动应变（`elastic-lift` 试验特性，`app/src/motion/deform.rs`, `bar_drag.rs`）**：
+   - *拉格朗日双模态解耦*：以按钮相对原矩形的宽高应变 $q = (q_1, q_2)$ 为广义坐标，正交投影为整体胀缩模态 $a = (q_1 + q_2)/2$ 与剪切差模 $b = (q_1 - q_2)/2$。忽略公共质量因子，构建拉格朗日量 $L = \frac{1}{2}(a'^2 + b'^2 - 44^2 a^2 - 26^2 b^2)$ 与瑞利耗散函数 $R = \frac{1}{2}(88 a'^2 + 41.6 b'^2)$。由含耗散的欧拉-拉格朗日方程导出两个独立阻尼振子（$a$ 模态 $\omega_a=44, \zeta_a=1.0$，初速度 $-1$；$b$ 模态 $\omega_b=26, \zeta_b=0.8$，初速度 $+1$），在 `360ms` 窗口内乘以 `smootherstep` 收尾包络并仅作用于绘制矩形（不改变命中测试与墨水落点）。与 $1\,\mu\text{s}$ 步长半隐式欧拉耦合方程在前 `180ms` 的最大绝对应变差仅 `1.284×10⁻⁶`。
+   - *玻璃等面积约束解析投影 (`deform::driven`)*：当按钮采用玻璃材质时，要求附加宽高倍率满足 $W \cdot H = 1$ 且 $W - H = 2b$，从而可完全跳过整体胀缩模态 $a$，仅保留经包络与释放权重缩放后的差模 $b$，直接解析求得唯一正倍率解 $W, H = \sqrt{1 + b^2} \pm b$。单次计算耗时从 `34.01 ns` 降至 `16.65 ns`（3,601 个时刻最大面积倍率误差 `2.39×10⁻⁷`）。
+   - *拖动加速度应变*：拖动过程中取追踪弹簧相邻帧速度差估计平均加速度（避免触点二阶差分噪声），令 $a = |a_x| - |a_y|$，通过饱和目标 $0.024a / (24000 + |a|)$ 驱动临界阻尼弹簧（$\omega = 52\,\text{rad/s}$）产生最大 2.4% 的横向拉宽/纵向拉高应变；松手时目标归零并采样解析曲线前 `1ms` 速度平滑接回原有返回曲线。
 
 #### 消息抽屉式拖动展开、施密特滞回与换行抢占接管
 
@@ -752,7 +755,7 @@ Silky `VelocityTracker`，采用**最近 $H = 0.1\text{s}$ 时间窗二次多项
 
 开启 `PageSettings::slider_physics` 后，参数滑块、开关与分段选择条均获得真实的物理越界与撞墙回弹手感：
 
-- **滑块越界橡皮筋与速度冲量注入 (`knob.rs`)**：滑块圆点在轨道内 1:1 跟手，拖出轨道两端后按渐近橡皮筋公式 $R \cdot \left(1 - \frac{1}{1 + \text{GIVE}\cdot|\text{over}|/R}\right)$（`REACH = 26.0px`, `GIVE = 0.55`）拉出，由弹簧（`HELD_W = 30.0, HELD_Z = 0.65`）追随；快速甩向端点时将手速按 `GIVE` 比例作为冲量注入弹簧（上限 `HIT_MAX = 1600.0px/s`），呈现先压入再顶回的冲击感。
+- **滑块越界橡皮筋、端点接触与牛顿冲量上界求解 (`knob.rs`, `contact.rs`, `impact.rs`)**：滑块圆点在轨道内 1:1 跟手，拖出轨道两端后按渐近橡皮筋公式 $R \cdot \left(1 - \frac{1}{1 + \text{GIVE}\cdot|\text{over}|/R}\right)$（`REACH = 26.0px`, `GIVE = 0.55`）拉出，由弹簧（`HELD_W = 30.0, HELD_Z = 0.65`）追随；`Contact` 枚举（`Left` / `Inside` / `Right`）记录上一接触侧，防止跨端直接跳变时漏掉冲量，`Impact` 保留最近 `24` 个带事件时间戳的样本（支持同时间戳覆写、时钟倒退/`40ms` 间隔/轨宽变化重建、退回轨内 `SLOP = 0.5px` 重新武装，并在越界前反向时缩短拟合窗口）。快速甩向端点时取速度差增量 $\Delta v = \max(0, j - \max(v, 0))$（上限 `HIT_MAX = 1600.0px/s`），并在双精度下通过极值正余弦解析式 $P = \max\left(x, g + \sqrt{A^2 + B^2} e^{-\zeta \theta / r}\right)$（$r = \sqrt{1 - \zeta^2}$，$u = v/\omega$，$A = d + \zeta u$，$B = ru$，$\theta = \operatorname{atan2}(B, A) \bmod 2\pi$）直接预测按住弹簧的首个外向极大值；若预测超过单次撞击预算 $B = \max(\text{REACH}, P(0, j, g))$，通过 12 步二分缩减新增冲量 $\Delta v$（误差 $\le 1600/4096 \approx 0.391\,\text{px/s}$），单次峰值计算耗时由 `36.19 ns` 降至 `21.17 ns`（264,708 个状态最大差 `0.00000763 px`），防止连续高频撞击导致位移无上限叠加。
 - **非对称双刚度撞墙回弹与贴边压扁 (`Rebound`, `KNOB_SQUASH`)**：松手后切换为 `silky_flat::spring::Rebound` 模型（轨道外硬弹簧 / 轨道内软弹簧，`SLOW = 0.55, CALM = 0.35, FIRM = 2.0`），圆点在端点内外多次衰减碰撞直到振幅小于 `REST = 0.3px`；视觉位移严格限幅于卡片边框 `ROOM = 4.5px` 内，超界部分转换为贴边压扁形变（`KNOB_SQUASH`）。开关与分段选择条（`kit.rs`）同样启用 `Moves::hits` / `Rest::hits` 撞边压扁与回弹。
 
 #### 微观选区逐字流态色彩渐变打断
@@ -826,8 +829,8 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 - **字形模糊精灵的前置 Gamma / 覆盖度校正 (`blur.rs`, `blur_pass.wgsl`)**：针对模糊文字特效，在分离式卷积之前直接依据字形覆盖度执行 Gamma 与对比度前置校正，避免模糊完成后校正导致扩散晕过度加深、入场文字呈现墨团发黑的视觉缺陷。
 - **模糊精灵暂存贴图与绑定缓存 (`blur.rs`)**：模糊精灵管线在 `SCRATCH_WIDTH = 2048` 的暂存贴图上按 Shelf 算法排布，水平/垂直两遍可分离高斯卷积；σ 达阈值时自动切换为按 2 的幂阶梯降采样，使重模糊与轻模糊开销恒定。暂存贴图**只增不减**，稳定动画复用显存；`src_groups` 缓存最多 6 个源贴图（字形贴图集两页+图片）的绑定组，避免重复创建；`plans`/`order`/`pass`/`draws` 中间数组容量留给下一帧，入场时上千精灵每帧分配几百 KB 完全消除。
 - **消息背景无损雾化分离 (`msg_mist.rs`, `msg_mist.wgsl`)**：事后差分逆向抠图（Reverse Difference Matting），在保留底层复杂折射/流体画面的同时，将上层消息图层精确解耦后施加独立雾化扩散再重新复合，背景纹理保持 100% 锐利。
-- **渲染器图片缓存与 LRU 驱逐 (`renderer/mod.rs`)**：`images: HashMap<u64, ImageTex>` 缓存上传到显存的图片（含 Mipmap），每帧更新 `last_used` 时间戳；`IMAGE_KEEP = 10s` 未被绘制的图片自动驱逐，配合 `crate::image::take_released()` 显式释放，防止显存泄漏；大图标记 `mipmapped` 后在第 0 级上传后由 `generate_mips` 在显卡上级联生成，避免 CPU 侧多份缩放图占用带宽。
-- **路径贴图缓存与动态倍增 (`renderer/mod.rs`)**：路径贴图采用 `etagere::BucketedAtlasAllocator` 矩形分配，放不下时**页面加倍**（渲染器重建贴图并拷贝旧内容），已到上限（4096）仍放不下则整页清空、下一帧按需重新栅格化；`path_atlas`/`path_data`/`path_tiles` 等 GPU 资源**只增不减**，稳定动画每帧复用，`trim()` 空闲时统一释放。**`PathData`/`PathAtlas`/`path_tiles`/`path_texels`/`path_tile_list`/`path_cursor` 全部 `Vec::clear()` 复用，避免分配抖动。**
+- **渲染器图片缓存与 LRU 驱逐（`renderer/context.rs:88`、`renderer/upload.rs:58,98`）**：`images: HashMap<u64, ImageTex>` 缓存上传到显存的图片（含 Mipmap），每帧更新 `last_used` 时间戳；`IMAGE_KEEP = 10s` 未被绘制的图片自动驱逐，配合 `crate::image::take_released()` 显式释放，防止显存泄漏；大图标记 `mipmapped` 后在第 0 级上传后由 `generate_mips` 在显卡上级联生成，避免 CPU 侧多份缩放图占用带宽。
+- **路径贴图缓存与动态倍增（`renderer/paths.rs`）**：路径贴图采用 `etagere::BucketedAtlasAllocator` 矩形分配，放不下时**页面加倍**（渲染器重建贴图并拷贝旧内容），已到上限（4096）仍放不下则整页清空、下一帧按需重新栅格化；`path_atlas`/`path_data`/`path_tiles` 等 GPU 资源**只增不减**，稳定动画每帧复用，`trim()` 空闲时统一释放。**`PathData`/`PathAtlas`/`path_tiles`/`path_texels`/`path_tile_list`/`path_cursor` 全部 `Vec::clear()` 复用，避免分配抖动。**
 
 - **BindGroup 缓存代失效** (`custom.rs:168-209`)：`BindCache` 键 `(buffer, texture_views)`，LRU max 16；全局 `TEXTURE_GENERATION` 原子计数器，**纹理 resize 单次增量即使所有条目失效**，优雅处理设备重置。
 
@@ -842,7 +845,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
   - *阶段 1：`prepare` 离屏预处理*：在主渲染之前调用，上传动态 Uniform 数据，并在专用离屏帧缓冲中执行水面网格推进、墨水扩散及受光体积烘焙；
   - *阶段 2：`backdrop` 背景捕获*：当主渲染遍历到该图元时，临时打断当前主通道，直接将视口底层已绘制的半精度浮点（Rgba16Float）画面无损回读并传递给 `filter_backdrop`，就地执行各向异性物理折射、柯西色散光谱积分与跨尺度高斯模糊；
   - *阶段 3：`draw` 精确主通路着色*：主通道重开，图元在严格绑定的屏幕空间裁剪矩形（`content_mask`）内执行最终材质着色与预乘 Alpha 混合；
-  - *纳秒级硬件时间戳性能分析 (`profile.rs`)*：管线内置基于 `wgpu::QuerySet` 的 `GpuTimer` 性能探针，利用显卡硬件时间戳计数器对每个绘制阶段（`prep` / `backdrop` / `draw`）进行非侵入式微秒/纳秒级精确测距，避免在 CPU 端频繁测量引起的显卡管线停滞（Pipeline Stall）与假性耗时偏差。**完整帧时间线 7 相位戳记：Upload / Blur / Custom Prepare/Backdrop/Draw / Record / Finish / Submit / Present；CPU 侧零侵入，无 Pipeline Stall。**
+  - *纳秒级硬件时间戳性能分析 (`profile.rs`)*：管线内置基于 `wgpu::QuerySet` 的 `GpuTimer` 性能探针，利用显卡硬件时间戳计数器对每个绘制阶段（`prep` / `backdrop` / `draw`）进行非侵入式微秒/纳秒级精确测距，避免在 CPU 端频繁测量引起的显卡管线停滞（Pipeline Stall）与假性耗时偏差。**完整帧时间线 10 相位戳记（`renderer/profile.rs` 的 `Phase` 枚举）：Build / Layout / Paint / Upload / Blur / Custom / Record / Finish / Submit / Present；Custom 的 prepare/backdrop/draw 在 Custom 阶段内嵌套计时（`custom.rs:111`）；CPU 侧零侵入，无 Pipeline Stall。**
 
 #### GPU 性能优化体系深度解析
 
@@ -851,7 +854,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 - **纹理代计数器失效** (`TEXTURE_GENERATION`)：单次原子增量使所有 `BindCache` 条目失效，无需显式遍历清理，处理 resize/设备重置。
 - **自适应分辨率调度** (`pace.rs`)：双 `Meter` (帧+天空) 监控；天空分辨率 0.8x 阶梯降级 (min 0.6) + 1.1x 阶梯回升，**2.5s 迟滞** 避免振荡；水面波纹隔帧步进；墨水 <18 FPS 切换简化参数集。
 - **帧节流模式** (`frame_limit.rs`)：`FrameLimit::Vsync` / `Cap` / `Unlocked` 三态；`present_mode()` 选 Mailbox/Immediate/FIFO。
-- **实例缓冲区 2 的幂增长** (`renderer/mod.rs:1313-1323`)：`mapped_at_creation=false`，避免映射同步开销。
+- **实例缓冲区 2 的幂增长**（`renderer/draw.rs:245`、`renderer/flat.rs:333`、`renderer/blur.rs:184`、`renderer/custom.rs:159`）：`mapped_at_creation=false`，避免映射同步开销。
 - **超采样自动禁用** (`rig.rs:25-27`)：`SUPERSAMPLE=2`，像素数 >6M 时自动关闭 (移动端大贴图保护)。
 - **位置快照对齐** (`rig.rs:33-35`, `POSITION_STEPS=256`)：`round(v*256)/256` 对齐幕布缝隙，避免呼吸/眨眼时 1px 抖动。
 - **阶段边距** (`rig.rs:223-234`)：离屏渲染目标预留边距，防止角色边缘几何裁切。
@@ -866,7 +869,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 - **变更回调钩子 (`on_change`)**：任意 `Send + 'static` 闭包注册，**在后台轮询线程触发**，UI 层用于请求重绘、丢弃衍生 GPU 资源。
 - **后台轮询机制**：200ms 周期 `stat` + `read`，`AtomicU64` 代计数器驱动增量重建，调试构建默认启用，发布构建零激活开销。
 - **全色域彩色字形与 Emoji 线性光面积积分 (`glyph_color.rs`)**：自研原生彩色字形解算管线，全面支持位图 Emoji（CBDT / Apple sbix 中的嵌入式 PNG 及 BGRA 格式）与 COLR/CPAL 多层矢量轮廓。在**严格线性光与预乘 Alpha 空间中实施盒式/三角形面积覆盖率解析重构**，即使在浮点亚像素偏移下也能达成色彩与位置的精准对齐。
-- **移动端多模态原生手势解算与动力学接管 (`gestures.rs`)**：跨 Android/iOS 双端的手势状态机：以微小死区门限（`TOUCH_SLOP = 8.0px`）解析防抖点按、连击计数、长按（`LONG_PRESS = 500ms`，映射为桌面级右键菜单）、长按拾取拖拽（`TouchDrag::Hold`）及主轴锁定平移；平移判定成立时首帧瞬间回补死区位移，抬手离屏瞬间将瞬时触控速度平滑交接给桌面级临界阻尼滚动物理系统（`scroll.rs`），并自动注入光标移出合成事件。
+- **移动端多模态原生手势解算与动力学接管 (`gestures.rs`)**：跨 Android/iOS 双端的手势状态机：以微小死区门限（`TouchTuning::DEFAULT.slop = 8.0`，`gestures.rs:39`）解析防抖点按、连击计数、长按（`TouchTuning::DEFAULT.hold = 400ms`，映射为桌面级右键菜单；另有 `repeat_gap = 300ms`、`repeat_reach = 100.0`）、长按拾取拖拽（`TouchDrag::Hold`）及主轴锁定平移；平移判定成立时首帧瞬间回补死区位移，抬手离屏瞬间将瞬时触控速度平滑交接给桌面级临界阻尼滚动物理系统（`scroll.rs`），并自动注入光标移出合成事件。
 - **双模态景深背板与自适应模糊降级 (`depth.rs`, `backdrop.rs`)**：侧边抽屉开启时，主对话视图联动发生水平景深位移（`dx = 70px`）与光照压暗（亮度 0.85）。在支持交换链回读的环境中启动全屏高斯模糊与平滑淡入；在受限图形环境中无缝降级为基于 GPU 片元解析计算的高斯柔化色块（`blur_blob`），确保低端设备与各类驱动环境下运行稳定。
 - **GPU 硬件 Mipmap 生成器与抗混叠三角滤波核 (`mips.rs`, `mips.wgsl`)**：纯 WGSL 硬件级联 Mipmap 渲染管线，采用半径为 1 个目标纹素的连续三角形核（Tent Filter，偶数步长对应 $[1, 3, 3, 1]/8$ 权重），将细线与边缘在奈奎斯特极限处的走样能量降至盒式采样的四分之一；针对非 2 的幂或奇数尺寸边界推导 $k = 2 + 1/n$ 动态步长与跨越最多 6 个源纹素的边界自适应归一化加权，并在预乘 Alpha 空间中确保半透明边缘纯净不发黑。**MipGen 管线全局静态缓存**（`CACHE: Mutex<Vec<Hot<Arc<MipGen>>>>`），按 `(device, format)` 分离，设备重置时旧条目自动丢弃，避免重复创建管线开销。
 - **锁相帧时钟与真实物理时间自适应拉伸 (`frame_clock.rs`, `frame_limit.rs`)**：连续出帧时严格按硬件垂直同步周期的整数倍步进动画时间，避免高刷屏下帧回调到达时间微小抖动引起的速度波动；辅以比例牵引滤波器（$\text{PULL} = 0.1$），每帧平滑吸收时钟与真实时间的微小偏差，保证长期零漂移且偏差始终在半个周期以内；提供 Vsync / 锁帧 Cap / 完全解锁 Unlocked 三态模式；将底层原生输入采样时间戳透传至手势层，保持手势速度计算精准。
@@ -918,7 +921,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 
 - **折行边界与字形坐标二分检索**：
   - `row_of_index`：折行边界 `wrap_boundaries` 单调，二分 $O(\log N_{\text{rows}})$ 求字节落在哪一折行
-  - `x_for_index`：字形按字节索引排布，首级在 `runs` 切片上二分定段，次级在 `glyphs` 数组内二分定字形，将富文本高亮、逐字入场动画的 $O(N^2)$ 遍历压制到 $O(N\log M)$
+  - `visual_x`（`typeset/block.rs:84`）：字形按字节索引排布，首级在 `runs` 切片上二分定段，次级在 `glyphs` 数组内二分定字形，将富文本高亮、逐字入场动画的 $O(N^2)$ 遍历压制到 $O(N\log M)$
 
 - **双向文本（BiDi）视觉重排**：含 RTL 文字的段落构建 `VisualLines`，按 UAX#9 L1/L2 逐行生成 `Segment`（含 `rtl` 标志）、`glyph_x` 数组。命中测试 `index_for_position` 与光标定位 `position_for_index` 均在视觉坐标系工作，与逻辑坐标解耦。
 
@@ -990,6 +993,11 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 
 - **选区渐变波 (`SelectFade`)**：拖动选区来回时，字符**不重置动画**，从当前微观混合色彩 (`C^0` 连续) 渐变至目标色；取消选区从末尾向开头 16ms 错峰波浪式褪色。
 
+- **编辑换行与缩放重排平滑滑移 (`glide::Reflow`, `glide::Glide`, `Arranged::insertion_tail`)**：
+  - *编辑换行滑移 (`Reflow`)*：在可编辑文本中增删字符导致已有旧字发生折行/换行时，按前缀序号与后缀末尾对齐匹配旧视觉行位置（`full_slots`），为跨行移动的旧字单独记录起始时间与原位偏移，采用 `Curve::EASE_OUT` 在 `fx::GLIDE` 时长内平滑滑至新行位置；**连续打字时保留已在进行的旧字位移动画，不中断或重启**，新输入字符仍走原有入场动画。
+  - *缩放重排滑移 (`Glide` / `Laid::glide_from`)*：页面无级缩放导致文本重新折行时，各字形从当前时刻所在位置平滑滑向新行坐标；发生换行的字不斜穿整段，而是旧行份顺读向滑出淡出、新行份从另一端滑入淡入。
+  - *行内插入后缀让位 (`insertion_tail`)*：入场中的新字在同一视觉行上推开后续已有字符时，记录 `(row_top, ordinal, dx)` 并在绘制时平滑衔接后缀水平位移。
+
 #### Markdown 流式稳态解析
 
 - **`LiveCache`**：仅重解析最后不稳定段落；已稳定前缀 (`head`/`head_blocks`) 直接复用，**O(1) 帧开销**。
@@ -1012,7 +1020,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 - **字形高斯模糊精灵与分级降采样卷积 (`blur.rs`, `blur_pass.wgsl`, `blur_draw.wgsl`, `paint.rs`)**：字符入场动效与界面聚焦所用的文字模糊构建于专用的 GPU 模糊精灵管线（Blur Sprite Pipeline）。主渲染开始前，在一张连续动态暂存贴图（`SCRATCH_WIDTH = 2048`）中执行水平与垂直两遍可分离高斯卷积；当 $\sigma$ 增大时自动切换为按 2 的幂阶梯降采样，使极重度模糊与轻度模糊具有恒定计算复杂度。终点绘制阶段运用三次 B 样条重构滤除双线性块状走样。单色字形的对比度与 Gamma 校正在模糊卷积前直接基于清晰覆盖度执行，避免稀薄扩散晕被过度加黑，保持文字入场清透。
 - **Markdown 块级装饰的协同物理入场 (`md_motion.rs`, `md_render.rs`)**：代码块底板、引用竖线、列表圆点/序号、任务复选框、表格边框及分割线完全绑定所在区块首个字符的入场时间戳（`RiseCache::span`）与缓动函数，实现一体化协同形变：代码块底板从起始高斯灰雾（$\sigma = 6.0\,\text{px}$）中向四周舒展凝实，语言标签自左向右滑入；引用竖线自顶向下生长，笔尖带有强调色辉光并随生长逐渐褪为正文色调；任务列表复选框伴随光斑滑入，对勾随后带光晕显现；表格网格随每行首字下边缘自顶向下展开，横线向右划出，纵线向下抽展。装饰性模糊阴影在入场期间 $\sigma$ 连续衰减至 0，与实体轮廓严格保持墨量能量守恒。
 - **动态文本形变替换 (`swap.rs`)**：用于按钮状态切换、网络搜索进展等动态交互场景的自研 `SwapText` 组件。当文本内容变更时，旧文本各字符沿阅读顺序自左向右依次向上飘散、高斯模糊并淡出，新文本字符自下方升起并锐化；同时元素的父级布局包围盒从旧尺寸平滑过渡至新尺寸，避免文字变长变短引发周围组件的阶跃重排。
-- **双弹簧连续轨迹与跨行软折行光标系统 (`caret.rs`, `follow_scroll.rs`)**：聊天输入框与单行文本框配备自研连续动态光标（`CaretTrail`）。打字输入时横向物理锁定于新字形的入场前沿（`follow_edge`），而方向键与鼠标点击则由临界阻尼弹簧平滑滑移；当文本输入发生折行或回车换行时，触发独立的行间软折行弹簧（`wrap`），光标斜向连续滑入新行，避免瞬间跳跃的视觉突兀感；光标闪烁由定时器按相位唤醒渲染帧，静止时零 CPU 消耗；结合多行输入框协同滚动（`FollowScroll`），在光标超出可视区域时由临界阻尼弹簧自动平滑跟进。
+- **双弹簧连续轨迹与跨行软折行光标系统（`silky_flat/src/field.rs` 的 `Caret`）**：聊天输入框与单行文本框配备连续动态光标（`Caret`，`field.rs:115`）。打字输入与方向键/鼠标点击均由 `Caret::slide` 平滑滑移（`field.rs:234`，`CARET_SLIDE=38.0`）；折行或回车换行走独立的软折行路径（`CARET_WRAP=26.0`，`field.rs:32`），光标斜向连续滑入新行；闪烁由 `Caret::hop`（`field.rs:185`）与 `Caret::next`（`field.rs:225`）按相位唤醒渲染帧，静止时零 CPU 消耗（`CARET_BLINK_MS=540`，`app/src/consts.rs:15`）；淡入淡出分别为 `CARET_FADE_IN=36.0` / `CARET_FADE_OUT=26.0`（`field.rs:28-29`）。
 - **顶栏控件长按拾取、惯性抛掷与流体墨水融合 (`bar_drag.rs`, `swipe.rs`, `page_slide.rs`)**：顶栏设置按钮具备长按浮起拾取交互：长按 0.8s 并在 0.12s 后由外向内泛起强调色辉光，按钮轻微回弹浮起成为带阴影拖尾的物理浮层；松手抛掷时实现全相空间速度解耦（`Throw`）：平行于目标方向的速度无缝注入贝塞尔曲线初速度，垂直于目标方向的速度注入解析闭式归零方程 $l(t) = v_\perp \cdot t (1 - t/T)^2$，在 $0.3\text{s}$ 内平滑将侧向漂移归零并直达目标；拖入输入框时触发水墨漫延（$\sigma$ 模糊自 3px 渐变至 12px），待墨水完全融入输入框后唤醒文件选择器；历史面板支持带二次方阻力曲线与投影甩动预判（`projected`）的抽屉向右滑移删除（`Swipe`）。
 - **长列表视口感知滚动暴露与排队节流调度 (`scroll_reveal.rs`, `hover_bar.rs`)**：设置抽屉与历史面板中的所有卡片及行条目具备方向自适应的“看到才入场”机制（`ScrollReveal`）：向上滚动时条目从下方向上浮起就位，向下滚动时自上方下落就位；条目完全滚出视口后自动复位，再次滚入时重新平滑呈现；长卡片按行细化入场，并设置动态排队延迟硬上限（`ROW_LAG = 0.35s`, `LIST_LAG = 0.15s`, `WAVE_LAG = 0.5s`），在快速来回滚动时主动截断积压排队，避免大片留白等待；按钮栏配备磁吸联动亮条（`HoverBar`），不仅支持光标在同栏按钮间以弹簧动力学直接滑移变形，还支持跨行跨列斜向直达与离栏就地淡出。
 
@@ -1073,7 +1081,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 - **单条超长消息内部的双级二分检索架构 (`silky_flat::typeset`)**：
   - 针对包含数万字、上千折行的超长单个代码块或长篇回复，底层排版系统深度消除线性遍历瓶颈：
   - **折行边界二分求根 (`row_of_index`)**：折行计算生成的断点数组 `wrap_boundaries` 具备严格的字符单调性：$\text{end\_of}(\text{row}_k) \le \text{start\_of}(\text{row}_{k+1})$。查询任意字节索引落在第几折行时，采用折半查找（Binary Search）在 $O(\log N_{\text{rows}})$ 步内精确求解行号，根绝了逐行扫描引发的 $O(N)$ 性能衰退。
-  - **双级字形嵌套二分定位 (`x_for_index`)**：字形数据按字节索引排布。查询字节对应的屏幕横坐标时，首级在 `runs` 切片上执行 `partition_point` 二分确定分段，次级在 `glyphs` 数组内部执行二次二分定位字形。在富文本高亮、代码块底色与逐字错峰入场（`RiseText`）等高频查寻场景下，将遍历复杂度由 $O(N^2)$ 压制在 $O(N \log M)$。
+  - **双级字形嵌套二分定位（`visual_x` + `row_of_index`）**：字形数据按字节索引排布。查询字节对应的屏幕横坐标时，首级在 `runs` 切片上执行 `partition_point` 二分确定分段，次级在 `glyphs` 数组内部执行二次二分定位字形。在富文本高亮、代码块底色与逐字错峰入场（`RiseText`）等高频查寻场景下，将遍历复杂度由 $O(N^2)$ 压制在 $O(N \log M)$。
   - Unicode 双向排版（BiDi）与文本选区中的字符簇（`clusters`）范围检索同样全链路基于二分求根。
 
 - **大尺度空间坐标下的自适应浮点停滞防御 (`spring.rs` 的 `stall` Defense)**：
@@ -1096,7 +1104,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 | **空间坐标系锚定平移补偿** | 相对位移守恒律；坐标系零漂移平移算子 | 二分定位视口空间锚点 $i_{\text{anchor}}$，计算位移差 $\Delta y$ 当帧全额平移滚动坐标 (`render.rs`) | **避免高度重估引起画面跳跃**：离屏历史消息精确高度替代估算高度后，累积总高变化导致视口内容瞬间位移；锚定补偿自动消除漂移，视觉严格保持绝对位置不动。 |
 | **离屏排版缓存分代释放与 GC** | 双指针归并线性扫描；$O(1)$ 游标轮询垃圾回收 | 双指针比对前后计划流即刻退场 (`release_offscreen`)；常数时间游标轮询补漏 (`sweep_release`) | **避免仅卸载 DOM 导致排版缓存常驻**：cosmic-text 字形向量与分行边界占用显著内存；离开保留区立即卸载排版结构保留文本本体，游标每帧轮询补做释放，避免内存微量泄露。 |
 | **长文本折行边界二分求根** | 折行切分边界单调性；$O(\log N_{\text{rows}})$ 二分折半求根 | `row_of_index` 折半二分解出字节落点所在行 (`silky_flat::typeset`) | **避免长文本千行线性逐行扫描**：几万字代码折成千行，逐字查询字符坐标按行线性遍历退化为 $O(N)$；二分求根将寻行开销降至微秒对数级。 |
-| **字形坐标二级嵌套二分定位** | 字符索引单调性；二级嵌套二分检索 | 首级二分切片 `runs`，次级二分字形 `glyphs` (`x_for_index` in `typeset/block.rs`) | **避免富文本样式与动画平方级遍历**：逐字富文本高亮与字符级入场动画每帧高频询问字形坐标；双级二分将查询复杂度由 $O(N^2)$ 压制至 $O(N \log M)$。 |
+| **字形坐标二级嵌套二分定位** | 字符索引单调性；二级嵌套二分检索 | 首级二分切片 `runs`，次级二分字形（`visual_x` in `typeset/block.rs:84`；行定位 `row_of_index` in `typeset/block.rs:183`；`partition_point` in `typeset/shaped.rs:146,150`） | **避免富文本样式与动画平方级遍历**：逐字富文本高亮与字符级入场动画每帧高频询问字形坐标；双级二分将查询复杂度由 $O(N^2)$ 压制至 $O(N \log M)$。 |
 | **大尺度空间浮点精度防御** | 全量 `f64` 按时间求值 + 切段预求 `settle` | [`segment.rs`](crates/silky_flat/src/segment.rs) 内部使用 `f64` 存储并预计算落定时刻 | **避免大坐标下单精度浮点舍入截断**：数十万像素坐标下 f32 ULP 达到 1/32px 以上；`f64` 按时间求值彻底消除逐帧舍入吃位移与假活空转。 |
 
 ---
@@ -1120,7 +1128,7 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 #### 3. 8 子模块全增量引擎
 - **状态变动路径 (`write → solve → settle → paint → nodes`)**：
   1. `write`：交换前后两张 `Frame`，按 `id` 对齐并逐字节比对 `Row`，未变节点与子树直接沿用 `Slots` 中已排好的位置与图元；
-  2. `solve` (`solve.rs`)：基于先序平表执行 Flex 与块级布局增量求解，约束（`CacheKey` / `Inputs`）未变且未标脏的子树整棵跳过（单元测试与从头全量求解逐位对照）；
+  2. `solve` (`solve.rs`, `engine/solve.rs`)：基于先序平表执行 Flex 与块级布局增量求解，约束（`CacheKey` / `Inputs`）未变且未标脏的子树整棵跳过（单元测试与从头全量求解逐位对照）；同时每个容器随槽位跨帧编译并复用 `Plan` 布局计划（识别 `FixedRow` / `EqualRow` / `MixedRow` / `Column` / `Stack` 等快速路径，写表时仅布局标脏行自底向上重编）。当自然高度的简单竖排容器（`Kind::Stack`）仅单个子块发生高度伸缩动画时，`stack_animation` 跳过通用的“未对齐 + 对齐”双遍（two-pass）测量，仅执行对齐的一遍并沿主轴累加精确高度与间隙差记录到 `gaps` 与 `exact_root`，在保持亚像素零头补偿完全一致的同时省去整棵树的第二遍布局求解；
   3. `settle`：摆好各节点目标位姿、裁切边界与过渡动画（支持 `Rest` 亮条跨栏交接 `link`、撞墙 `hits` 等）；
   4. `paint`：合成当前帧外观（含 `hover`/`press`/换色插值），仅重发外观或内容变动的图元；
   5. `nodes`：将变动同步至输出给 GPU 的 `FlatNode`、`FlatClip`、`FlatPaint` 表并记录 `Dirt` 脏下标。
@@ -1137,7 +1145,11 @@ Silky 在交互过渡、弹簧收尾落地、矢量轮廓与 2D 角色动作四�
 
 #### 5. 多平表组合、文字、输入与全平台后端
 - **多平表与窗口调度 (`screen.rs`, `pane/`)**：`Screen` 管理窗口内多张平表的绘制与命中测试顺序并保留已发布的输入路由；`pane/` 负责帧时钟、预栅格化预算（`pacing.rs`）、焦点与场景提交。
-- **文字排版与输入 (`typeset/`, `glyph_raster.rs`, `glyph_color.rs`, `atlas.rs`, `edit.rs`, `rise/`)**：结合 `cosmic-text` 字体整形、自研折行与格林公式六次多项式求积字形光栅化（`1/65536 px` 亚像素吸附）、彩色字形与图集缓存；内置 `Edit` 输入状态机与 `RiseText` 逐字入场及流式选区渐变。
+- **文字排版与输入 (`typeset/`, `glyph_raster.rs`, `glyph_color.rs`, `atlas.rs`, `edit.rs`, `rise/`)**：结合 `cosmic-text` 字体整形、自研折行与格林公式六次多项式求积字形光栅化（`1/65536 px` 亚像素吸附）、彩色字形与图集缓存；内置 `Edit` 输入状态机与 `RiseText` 逐字入场、编辑换行滑移及流式选区渐变。
+- **解析矢量路径与几何管线 (`path/`, `pane/draw.rs`)**：
+  - *可持有解析路径 (`PathGeometry`, `PlacedPath`, `PathQuality`)*：通过 `Sketch::retained_fill` / `retained_stroke` 与 `Pane::draw_geometry` 跨帧保留原始解析曲线及最近细分容差档位（`Level`），颜色与 DPI 不进入形状键；放大越界立即升级、缩小时跨两个倍频程才释放细节防抖动重建；纯平移直接命中局部路径并仅返回偏移量，**零重新求并（`union_edges`）与裁剪键构建**；`PlacedPath::hit` 基于画面实际提交的边做射线计数与逆变换，命中与渲染严格一致。
+  - *单轮廓快速路径 (`simple_boundary`)*：当单轮廓开链在闭合弦上的投影严格递增且内部顶点全在弦同侧（并同步校验 `f32` 量化后不折返）时，直接生成有向边，跳过通用的横条扫描线求并（`union_edges`）。
+  - *列主序齐次变换与弧长采样 (`PathTransform`, `PathSpace`, `PathMeasure`)*：`f64` 精度 3×3 齐次矩阵支持 `relative`（大坐标视口相减防精度丢失）、`perspective`、`turn_y`（绕 Y 轴 3D 旋转透视）与 `jacobian` 切向量导数，映射时保留 $w > 0$ 符号防止相机后方点翻转，`PathSpace` 支持半平面剔除；`PathMeasure` 基于五点自适应 Gauss-Legendre 积分（`1e-10` 相对精度）与牛顿-二分混合求根实现与渲染倍率无关的等弧长采样与单位切线计算。
 - **跨平台后端 (`platform/`)**：原生支持桌面端 `winit`、Android（JNI）与 iOS 系统接口，以及无窗口 `headless.rs` 用于自动化布局测量与逐像素回归测试。
 
 #### 精确无级缩放架构
@@ -1232,11 +1244,11 @@ Silky 内置面向桌面与本地工作区的完整 Agent 执行循环，采用�
   - **三层放行模式**：支持**逐次询问**、**直接执行**与**AI 安全审核 (`review.rs`)**——在执行命令或写改文件前，将调用内容与用户最近原话（≤4000 字）交给独立审核模型裁决 `allow` / `deny` / `ask`（拿不准、超时或出错一律退回人工确认），并将文件内容、网页与工具结果严格视为不可信数据，有效拦截提示词注入诱导。
 
 ### 自研异步网络与传输栈
-- **三种传输协议 (HTTP/1.1, HTTP/2 & HTTP/3 over QUIC) 与显式禁用 0-RTT 的工程考量 (`net.rs`, `client.rs`)**：
+- **三种传输协议 (HTTP/1.1, HTTP/2 & HTTP/3 over QUIC) 与显式禁用 0-RTT 的工程考量 (`net/`, `client.rs`)**：
   自研网络后端 `silky-ai-hd` 原生集成 QUIC / H3、H2 与 H1 协议栈，并采用“**打字预热 + 长连接复用 + 1-RTT 票据恢复**”组合方案来消除握手延迟，同时**显式关闭 0-RTT（`tls.enable_early_data = false`）**：
-  - **1. AI `POST` 请求非幂等，0-RTT 存在重放风险**：TLS 1.3 / QUIC 的 0-RTT 早期数据在协议层不具备抗重放保证；AI 对话、计费与工具调用请求几乎全部是非幂等的 `POST` 请求，一旦被中间人重放会导致重复扣费或重复触发副作用，因此 [`tls_client_config`](silky-ai-hd/src/net.rs#L767-L785) 显式禁用 `enable_early_data`。
+  - **1. AI `POST` 请求非幂等，0-RTT 存在重放风险**：TLS 1.3 / QUIC 的 0-RTT 早期数据在协议层不具备抗重放保证；AI 对话、计费与工具调用请求几乎全部是非幂等的 `POST` 请求，一旦被中间人重放会导致重复扣费或重复触发副作用，因此 [`tls_client_config`](silky-ai-hd/src/net/tls.rs#L46) 显式禁用 `enable_early_data`。
   - **2. `prewarm` 预热 + `MuxPool` 连接池已覆盖建连延迟**：用户在输入框打字时即触发 `prewarm` 提前建连；同时 [`client.rs`](silky-ai-hd/src/client.rs#L428-L515) 维护多路复用会话池（HTTP/3 空闲保活 `120s`、HTTP/2 与 HTTP/1.1 保活 `50s`、H1 单目标最多 4 条空闲连接）。实际发送请求时直接复用已握手的加密信道，本身就是**零握手等待**，无需冒 0-RTT 重放风险。
-  - **3. 仅在重建连接时使用 1-RTT 会话票据恢复 (`cached_tls_config`)**：当连接空闲超时回收需重新建连时，[`cached_tls_config`](silky-ai-hd/src/net.rs#L790-L811) 按 `(根证书, ALPN, TLS 版本)` 缓存最多 16 份 `ClientConfig`，复用挂载其上的 TLS 会话票据进行 **1-RTT 会话恢复**（省去完整握手的证书链校验与一次密钥交换），兼顾首包安全与建连速度。
+  - **3. 仅在重建连接时使用 1-RTT 会话票据恢复 (`cached_tls_config`)**：当连接空闲超时回收需重新建连时，[`cached_tls_config`](silky-ai-hd/src/net/tls.rs#L69) 按 `(根证书, ALPN, TLS 版本)` 缓存最多 16 份 `ClientConfig`，复用挂载其上的 TLS 会话票据进行 **1-RTT 会话恢复**（省去完整握手的证书链校验与一次密钥交换），兼顾首包安全与建连速度。
 - **Unix 域套接字（UDS）本地直连 (`silky-ai-hd/src/net/target.rs`, `app/src/ai/backend/transport.rs`, `settings_panel.rs`)**：支持通过本地 Unix 域套接字直连本地 LLM 推理服务，跳过网络协议栈、TLS 与系统代理，固定走 HTTP/1.1：
   - 支持 `unix:/run/llm.sock`、`unix:/run/llm.sock:/v1`（最后一个 `:/` 之后为接口路径，未写路径自动补全 `/v1`）以及兼容 `requests-unixsocket`/Docker SDK 的百分号编码写法 `http+unix://%2Frun%2Fllm.sock/v1`；
   - 设置面板支持在 `TCP / QUIC` 与 `UDS` 间一键切换（`Settings::uds`），开启后直接填写套接字文件绝对路径，[`socket_url`](app/src/ai/backend/transport.rs#L50-L54) 自动补齐 `unix:` 前缀并折叠隐藏协议选择项。
@@ -1261,15 +1273,15 @@ Silky 内置面向桌面与本地工作区的完整 Agent 执行循环，采用�
 | 交互组件与动力学场景 | 源码文件与位置 (Clickable Link) | 结构体与字段标识 | 物理参数与相态 ($\omega, \zeta, \text{eps}$) | 交互特征与工程学目标 |
 | :--- | :--- | :--- | :--- | :--- |
 | **动力学底座与统一求解器** | [`crates/silky_flat/src/spring.rs`](crates/silky_flat/src/spring.rs), [`segment.rs`](crates/silky_flat/src/segment.rs) | `Spring`, `respond`, `respond3`, `Damping::Smooth`, `Spring::landing`, `Spring::settle` | 二阶/三阶 ODE 统一时间轴振子引擎 | 求解二阶/三阶常微分方程闭式解，按 `ease::secs` 直接求值并支持 `Spring::track` 线性目标切段与 `Spring::landing` 单调五次落地 |
-| **列表滚动边界伸缩追踪** | [`app/src/motion/scroll.rs`](app/src/motion/scroll.rs#L64) | `ScrollState::max_s` | $\omega = 22.0, \zeta = 1.0, \text{eps} = 0.01$ (临界阻尼) | 流式输出增高、图片异步加载或视口高度变化时的最大滚动上限平滑伸缩，视线不跳变 |
-| **列表越界触边外冲吸能** | [`app/src/motion/scroll.rs`](app/src/motion/scroll.rs#L633) | `overscroll outward: Spring` | $\omega = 4.941, \zeta = 2.830$ (强过阻尼) | 触顶/触底猛甩高速撞边时，以特征根 $-0.90 / -27.1$ 纯黏性指数衰减，像冲入泥沼般平滑吸能 |
-| **列表越界屏幕空间折返** | [`app/src/motion/scroll.rs`](app/src/motion/scroll.rs#L647) | `overscroll return: Spring` | $\omega = 11.0, \zeta = 1.0, \text{eps} = 0.01$ (临界阻尼) | 在屏幕视觉坐标系自外冲极值点以零初速柔和折返，中段加速，末段零过冲落定 |
-| **视口滚动目标平滑跟随** | [`app/src/motion/scroll.rs`](app/src/motion/scroll.rs#L484) | `follow: Spring` | $\omega = 18.0, \zeta = 1.0$ (临界阻尼) | 视口滚动定位吸附与拖拽手势抬手跟手平滑过渡 |
-| **连续滚轮滑行自适应降频** | [`app/src/motion/scroll.rs`](app/src/motion/scroll.rs#L493) | `glide: Spring` | $\omega \in [12.0, 24.0], \zeta = 1.0$ (自适应耦合) | 动态测量离散滚轮间隔，平滑降频，消除离散冲刺脉冲带来的文字抖动 |
-| **光标同行微移刚性滑移** | [`app/src/view/widgets/caret.rs`](app/src/view/widgets/caret.rs#L56-L76) | `CaretTrail::offset` | $\omega = 38.0, \zeta = 1.0$ (极高频刚性) | 连击方向键时 2~3px 微移约 0.12s 极速到位，连成平滑位移流 |
-| **光标换行/回车软折行滑移** | [`app/src/view/widgets/caret.rs`](app/src/view/widgets/caret.rs#L63-L76) | `CaretTrail::wrap` | $\omega = 26.0, \zeta = 1.0$ (柔和临界阻尼) | 回车换行或打字自动折行时，光标横穿数百像素斜向滑入新行首，避免视觉跳跃失焦 |
-| **光标呼吸闪烁非对称渐变** | [`app/src/view/widgets/caret.rs`](app/src/view/widgets/caret.rs#L167-L185) | `CaretBlink::alpha` | 入场 $\omega = 36.0$, 出场 $\omega = 26.0, \zeta = 1.0$ | 非对称淡入淡出模拟自然呼吸感；10s 无操作自动停振常亮，静止零 CPU 消耗 |
-| **消息气泡纵向浮起入场** | [`app/src/text/message.rs`](app/src/text/message.rs#L147-L518) | `BubbleDynamic::y` | $\omega = 14.0, \zeta = 0.88, \text{eps} = 0.02$ (微欠阻尼) | 消息自下方 32px 浮起入场，带有轻微而活泼的回弹弹性触感 |
-| **消息气泡水平对齐入场** | [`app/src/text/message.rs`](app/src/text/message.rs#L148-L519) | `BubbleDynamic::x` | $\omega = 14.0, \zeta = 0.92, \text{eps} = 0.02$ (微欠阻尼) | 消息左右对齐滑入，微小弹性阻尼消除生硬卡顿感 |
-| **消息气泡透明度渐变** | [`app/src/text/message.rs`](app/src/text/message.rs#L149-L520) | `BubbleDynamic::enter` | $\omega = 16.0, \zeta = 1.0, \text{eps} = 0.001$ (严格临界阻尼) | 透明度 $0.0 \to 1.0$ 单调上升，严禁超调振荡（防色彩溢出与二次闪烁） |
-| **流式气泡框动态宽度拉伸** | [`app/src/text/message.rs`](app/src/text/message.rs) | | | |
+| **列表滚动边界伸缩追踪** | [`app/src/motion/scroll/api.rs`](app/src/motion/scroll/api.rs#L23) | `ScrollState::max_s` | $\omega = 22.0, \zeta = 1.0, \text{eps} = 0.01$ (临界阻尼) | 流式输出增高、图片异步加载或视口高度变化时的最大滚动上限平滑伸缩，视线不跳变 |
+| **列表越界触边外冲吸能** | [`app/src/consts.rs`](app/src/consts.rs#L53-L54) | `BOUNCE_OUT_OMEGA` / `BOUNCE_OUT_ZETA`（`app/src/consts.rs:53-54`） | $\omega = 4.941, \zeta = 2.830$ (强过阻尼) | 触顶/触底猛甩高速撞边时，以特征根 $-0.90 / -27.1$ 纯黏性指数衰减，像冲入泥沼般平滑吸能 |
+| **列表越界屏幕空间折返** | [`app/src/consts.rs`](app/src/consts.rs#L58-L59) | `BOUNCE_OMEGA` / `BOUNCE_ZETA`（`app/src/consts.rs:58-59`） | $\omega = 11.0, \zeta = 1.0, \text{eps} = 0.01$ (临界阻尼) | 在屏幕视觉坐标系自外冲极值点以零初速柔和折返，中段加速，末段零过冲落定 |
+| **视口滚动目标平滑跟随** | [`app/src/consts.rs`](app/src/consts.rs#L39) | `FOLLOW_OMEGA`（`app/src/consts.rs:39`） | $\omega = 16.0, \zeta = 1.0$ (临界阻尼) | 视口滚动定位吸附与拖拽手势抬手跟手平滑过渡 |
+| **连续滚轮滑行自适应降频** | [`app/src/consts.rs`](app/src/consts.rs#L36) | `GLIDE_OMEGA`（`app/src/consts.rs:36`）/ `WHEEL_RUN_OMEGA`（`app/src/motion/scroll/state.rs:15`） | $\omega \in [12.0, 24.0], \zeta = 1.0$ (自适应耦合) | 动态测量离散滚轮间隔，平滑降频，消除离散冲刺脉冲带来的文字抖动 |
+| **光标同行微移刚性滑移** | [`crates/silky_flat/src/field.rs`](crates/silky_flat/src/field.rs#L234) | `Caret::slide`（`silky_flat/src/field.rs:234`，`CARET_SLIDE=38.0`） | $\omega = 38.0, \zeta = 1.0$ (极高频刚性) | 连击方向键时 2~3px 微移约 0.12s 极速到位，连成平滑位移流 |
+| **光标换行/回车软折行滑移** | [`crates/silky_flat/src/field.rs`](crates/silky_flat/src/field.rs#L32) | `Caret::slide` 折行路径（`CARET_WRAP=26.0`，`silky_flat/src/field.rs:32`） | $\omega = 26.0, \zeta = 1.0$ (柔和临界阻尼) | 回车换行或打字自动折行时，光标横穿数百像素斜向滑入新行首，避免视觉跳跃失焦 |
+| **光标呼吸闪烁非对称渐变** | [`crates/silky_flat/src/field.rs`](crates/silky_flat/src/field.rs#L185-L229) | `Caret::hop` / `Caret::lit`（`silky_flat/src/field.rs:185,219`；`CARET_FADE_IN=36.0` / `CARET_FADE_OUT=26.0`，`field.rs:28-29`） | 入场 $\omega = 36.0$, 出场 $\omega = 26.0, \zeta = 1.0$ | 非对称淡入淡出模拟自然呼吸感；10s 无操作自动停振常亮，静止零 CPU 消耗 |
+| **消息气泡纵向浮起入场** | [`app/src/text/message/anim.rs`](app/src/text/message/anim.rs#L78) | `Entry::y`（`app/src/text/message/anim.rs:78`，`ENTRY_RISE=32.0`） | $\omega = 14.0, \zeta = 0.88, \text{eps} = 0.02$ (微欠阻尼) | 消息自下方 32px 浮起入场，带有轻微而活泼的回弹弹性触感 |
+| **消息气泡水平对齐入场** | [`app/src/text/message/anim.rs`](app/src/text/message/anim.rs#L77) | `Entry::x`（`app/src/text/message/anim.rs:77`，`ENTRY_SIDE=24.0`） | $\omega = 14.0, \zeta = 0.92, \text{eps} = 0.02$ (微欠阻尼) | 消息左右对齐滑入，微小弹性阻尼消除生硬卡顿感 |
+| **消息气泡透明度渐变** | [`app/src/text/message/anim.rs`](app/src/text/message/anim.rs#L80) | `Entry::k`（`app/src/text/message/anim.rs:80`，`ENTRY_FADE_OMEGA=16.0`） | $\omega = 16.0, \zeta = 1.0, \text{eps} = 0.001$ (严格临界阻尼) | 透明度 $0.0 \to 1.0$ 单调上升，严禁超调振荡（防色彩溢出与二次闪烁） |
+| **流式气泡框动态宽度拉伸** | [`app/src/text/message/`](app/src/text/message/) | | | |

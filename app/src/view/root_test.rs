@@ -243,6 +243,35 @@ fn push(s: &mut Settings) {
 }
 
 #[test]
+fn light_chat_surfaces_stand_out_at_wide_and_narrow_widths() {
+    for dims in [(W, H), (420.0, 720.0)] {
+        Headless::with_virtual_time(|| {
+            let t = Test::new(1.0, dims, |s| {
+                s.page.appearance = Appearance::Light;
+                s.page.caret = false;
+            });
+            let (composer, reply) = t.look(|r| {
+                let composer = r.input.frame().expect("输入框已布局").center();
+                let reply = &r.chat.messages[1];
+                let (x, y) = reply.box_origin.get();
+                let (_, h) = reply.box_natural.get();
+                (composer, Point::new(Px(x + 8.0), Px(y + h / 2.0)))
+            });
+            let (w, rgba) = t.shot().expect("浅色对话截图");
+            let pixel = |p: Point<Px>| {
+                let i = (p.y.0 as usize * w as usize + p.x.0 as usize) * 4;
+                [rgba[i], rgba[i + 1], rgba[i + 2]]
+            };
+            for (node, point, minimum) in [("输入框", composer, 4), ("回复框", reply, 4)] {
+                let fill = pixel(point);
+                let page = pixel(Point::new(Px(2.0), point.y));
+                assert!(fill.into_iter().zip(page).any(|(a, b)| a.abs_diff(b) >= minimum), "{dims:?}：{node} {fill:?} 与页面 {page:?} 太接近");
+            }
+        });
+    }
+}
+
+#[test]
 fn root_pictures() {
     use super::gold_test as gold;
     if !gold::enabled() {

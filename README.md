@@ -8,16 +8,6 @@
 
 ---
 
-## 效果展示
-
-Silky 的展示视频（1K / 60Hz）：
-
-<video src="film-out/silky-flow-showcase-175-en-1k-60hz.mp4" controls width="100%"></video>
-
-[▶ 查看 / 下载展示视频 (silky-flow-showcase-175-en-1k-60hz.mp4)](film-out/silky-flow-showcase-175-en-1k-60hz.mp4)
-
----
-
 ## Linux Windows Mac 安装构建与运行
 
 需要较新的 stable Rust（开发时用的是 1.99）。
@@ -68,7 +58,7 @@ cargo test --workspace         # 所有成员（Android 那一个要 NDK，可�
 
 | 领域 | 核心实现 | 技术亮点 |
 | :--- | :--- | :--- |
-| **前端运行时** | `silky_flat` (自研平表 UI 框架，Rust + wgpu) | **单一世界与统一平表架构**：整个应用是一个普通 Rust 根结构 `World`（`ChatRoot`），无信号树与订阅表；事件/投递箱直接拿 `&mut World` 改字段，副作用走 `Fx`，改动即递增 `EPOCH` 代数；窗口/输入/排版/渲染器全量并入 `silky_flat`；每行 **64 字节**先序节点 `Row`、视图是只读纯函数、`Copy` 事件闭包按字节存表零装箱；变动仅重写受影响平表并逐字节比对（约 `0.15 µs/行`），跨帧 `Slots` 与 Fenwick 树状数组 `ListMem` 留存排版/字形/动画；`write → solve → settle → paint → nodes` 8 子模块增量引擎 + 纯动画 `tick`；**32 字节图元 `FlatInst` + 三张 `Rgba32Float` 数据贴图 + 组变换 `FlatClip::pose`**（滚动/滑页仅改组表 1 条记录，零重发图元）+ `Table::patch` 增量上传与**像素级伤害重绘**；winit / Android JNI / iOS / Headless 全平台后端 |
+| **前端运行时** | `silky_flat` (自研平表 UI 框架，Rust + wgpu) | **单一世界与统一平表架构**：整个应用是一个普通 Rust 根结构 `World`（`ChatRoot`），无信号树与订阅表；事件/投递箱直接拿 `&mut World` 改字段，副作用走 `Fx`，改动即递增 `EPOCH` 代数；窗口/输入/排版/渲染器全量并入 `silky_flat`；每行 **64 字节**先序节点 `Row`、视图是只读纯函数、`Copy` 事件闭包按字节存表零装箱；变动仅重写受影响平表并逐字节比对（约 `0.15 µs/行`），跨帧 `Slots` 与 Fenwick 树状数组 `ListMem` 留存排版/字形/动画；`write → solve → settle → paint → nodes` 8 子模块增量引擎（`Plan` 布局编译计划与 `stack_animation` 单遍竖排动画）+ 纯动画 `tick`；**解析矢量路径管线**（`PathGeometry` 跨帧分级缓存与纯平移零重算、`simple_boundary` 单轮廓免求并、`PathTransform` 齐次透视与 `PathMeasure` 等弧长采样）；**32 字节图元 `FlatInst` + 三张 `Rgba32Float` 数据贴图 + 组变换 `FlatClip::pose`**（滚动/滑页仅改组表 1 条记录，零重发图元）+ `Table::patch` 增量上传与**像素级伤害重绘**；winit / Android JNI / iOS / Headless 全平台后端 |
 | **渲染管线** | wgpu + WGSL | Rgba16Float HDR、**双三角形锐化下采样**、**圆角矩形闭式覆盖率积分 (`atan2`)**、**全裁切区抗锯齿去重**、**防像素抖动体系**（`round_edge` 跨零点统一下舍入、`sample_phased` 四相连续插值、`sample_moving` 4×4 Catmull-Rom 重采样） |
 | **自定义绘制** | `CustomDraw` 三阶段管线 | `prepare` / `backdrop` / `draw`、**10 相位 CPU 剖析 + 4 段 GPU 编码器剖析 + 1024 具名片段通道内时间戳（零 Pipeline Stall）**、**设备预热线程、零分配帧调度** |
 | **着色器运行时** | `silky_shader` | `wgsl!()` 宏、**Hot<T> 热重载**、依赖图自动捕获、双错误域捕获 |
@@ -81,7 +71,7 @@ cargo test --workspace         # 所有成员（Android 那一个要 NDK，可�
 | **大气光学、体积光与人物光学** | `silky_sky` (`sky.rs`, `ice.rs`, `drops.rs`, `corona.rs`, `refraction.rs`, `optics.wgsl`, `actor.rs`, `delight.rs`) | **物理大气与体积光**：Hillaire 2020 + Bruneton 三表 LUT、双瓣 HG Mie 散射、森林三级级联阴影 + 48 层半影体积丁达尔效应、$64^3$ 5 八度 FBM 风平流重投影体积云、极光真实发射光谱 (557.7/630.0/391.4nm)、24×12 全天球探针、AgX 色调映射<br>**真实冰晶蒙特卡洛 + 统一光学查找表**：5 种六棱柱冰晶群组后台 **2400 万光线**蒙特卡洛追踪至 `720×360×11` 图层（22°/46° 晕、上下切弧/外接晕、帕里弧、幻日/幻日环、**120° 幻日**、**柱晶上下侧弧**、环天顶/环地平弧、光柱）；`2304×34` 统一光学查找表 `drops_t` 合并彩虹（Airy + 几何光学）、华/云上虹彩（Fraunhofer Airy 斑 + 几何光学，均以 **Lorenz–Mie 严格解**对拍）与球壳大气折射（Edlén 色散，**地平线绿闪**、落日压扁、**下蜃景**与 `shimmer` 热空气闪烁）；曙暮光线/反曙暮晖、地影与金星带、82km 夜光云；**Berry 四中性点天空偏振**与水体/彩虹偏振<br>**人物光学**：立绘轮廓 `R32Float` 多重网格 V(1,1) 泊松充气（$\kappa=32$ 抗锯齿边界）/ 2D Rig 网格独立烘焙分层叠加；赛璐璐去光剥离画师预绘阴影；皮肤 HSV 材质识别；物理天光/森林光斑/屏幕空间自阴影与背面 HG 透射、电介质 GGX+sheen+light wrap、平面正交测光与双轨白平衡 |
 | **本地 Agent（双轨工具调用与安全审核）** | `app/src/ai/agent/` + `native.rs` + `subagent.rs` + `review.rs` | **13 个本地工具**：`bash`/`powershell`、`read`（支持读图转 `IMAGE_MARK`）、`write`、`edit`、`glob`、`grep`、`fetch`、`web_search`、`job`（后台命令，≤8 个/256MB 上限/结束主动唤醒）、`task`（子代理 ≤40 步/每步 ≤8 调用/自动收尾汇报）、`todo`（≤30 项）、`ask`（2~8 方案交互式表格）<br>**双轨调用**：原生 Function Calling（OpenAI/Claude/Gemini/DeepSeek/Kimi/智谱/通义/Mistral/OpenRouter，透传思考签名）与纯文本标记 `<agent_start>…<agent_end>` 无缝互转，跨模型切换仍可衔接<br>**安全与隔离**：每次调用独立线程，Esc/切对话/新消息即连子进程树强杀；三层放行（逐次询问 / **AI 安全审核**仅看用户原话裁决 allow/deny/ask 拦截网页/文件诱导 / 直接执行） |
 | **无级缩放** | `PageZoom` + `GlyphZoom` + `Snap::handoff` (`zoom.rs`, `geometry.rs`, `atlas.rs`) | **`0.5x~3.0x` 全局逻辑重排缩放**：缩放并入设备像素比，在对数空间以临界阻尼弹簧（`OMEGA=26.0`）或双指跟手捏合缩放；**CPU 图集梯子/精确双模式**（`Balanced` 4 档、`Aggressive` 24 档多线程栅格化，均 `0.5 ms/帧` 落定零跳变；`Exact`/`Fine` `1/64 px` 实时栅格化锐度 `1.000`，连续 2 帧超 `1.5×` 预算自动降级）；**`Snap::handoff` 网格交接**（摆放按 $p$、长度按 $q=pt/s$ 线性交接 + `ahead` 预测，零抖动不裂边）；**最窄宽度预折行防跳行**与 `600ms` 焦点锚定 |
-| **交互与物理动画** | `msg_actions.rs`, `render/goo.rs`, `pull.rs`, `bar_drag.rs`, `knob.rs`, `kit.rs`, `swipe.rs` | **水滴分裂气泡工具栏**：下拉消息气泡鼓胀 `swell`、底边水滴三次多项式光滑并集分裂（`Goo::new`）、断颈后横向流开（`spread`）与**三阶临界阻尼颜色过渡**（`TINT_OMEGA`）、逆序吸回气泡脉冲（`SWALLOW`）及点击按钮卷尺收拢扫光（`PRESS_HOLD`）；**上拉/下拉弹射搜索**：长按蓄力下陷弹起、直接上拉撞顶压扁（`SQUASH`）展开搜索框，以及下拉橡皮筋（`DOWN_REACH=60px`）弹弓发射；**顶栏抛掷**：正交速度解耦 + 三次侧向制动 + GPU 墨水融合；**滑块与开关物理**：越界橡皮筋、高速撞头冲量注入、非对称 `Rebound` 撞墙回弹与贴边压扁（`KNOB_SQUASH`） |
+| **交互与物理动画** | `msg_actions.rs`, `render/goo.rs`, `pull.rs`, `bar_drag.rs`, `knob.rs`, `kit.rs`, `swipe.rs`, `impact.rs`, `deform.rs` | **水滴分裂气泡工具栏**：下拉消息气泡鼓胀 `swell`、底边水滴三次多项式光滑并集分裂（`Goo::new`）、断颈后横向流开（`spread`）与**三阶临界阻尼颜色过渡**（`TINT_OMEGA`）、逆序吸回气泡脉冲（`SWALLOW`）及点击按钮卷尺收拢扫光（`PRESS_HOLD`）；**上拉/下拉弹射搜索**：长按蓄力下陷弹起、直接上拉撞顶压扁（`SQUASH`）展开搜索框，以及下拉橡皮筋（`DOWN_REACH=60px`）弹弓发射；**顶栏抛掷与拉格朗日弹性形变**：正交速度解耦 + 三次侧向制动 + GPU 墨水融合，`elastic-lift` 试验特性提供拉格朗日双自由度解耦（整体胀缩 + 剪切差模）、玻璃等面积解析投影 $\sqrt{1+b^2}\pm b$ 与拖动加速度应变；**滑块牛顿冲量上界与触点重采样**：`VelocityTracker::resample` 无分配环形重采样，越界橡皮筋结合 `Contact` / `Impact` 解析预测首个外向极大值并 12 步二分剪裁冲量，配合非对称 `Rebound` 撞墙回弹与贴边压扁（`KNOB_SQUASH`）；**文本动画**：`RiseText` 逐字入场、编辑换行滑移（`Reflow`）与缩放重排滑移（`Glide`） |
 | **网络传输** | `silky-ai-hd` (HTTP/1.1/2/3 & UDS) | **打字预热 `prewarm` + `MuxPool` 连接池（H3 120s / H2·H1 50s 保活，零握手等待）+ `cached_tls_config` 1-RTT 票据恢复（显式禁用 0-RTT 防 `POST` 重放）**、**Unix 域套接字 UDS (`unix:` / `http+unix://` 本地直连 HTTP/1.1)**、**无锁 SPSC + Dekker 跨线程**、**零拷贝 SSE (Cow 借用)** |
 
 ---

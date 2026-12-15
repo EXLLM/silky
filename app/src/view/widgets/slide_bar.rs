@@ -7,35 +7,14 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use silky_flat::*;
+use silky_flat::{fx::press_bounce, *};
 
 use crate::theme::look;
 use crate::util::{alpha_linear, smootherstep};
 
-/// 点选回弹（见 Press）：先用 BOUNCE_IN 秒平滑地缩到 1 - BOUNCE_DEPTH，再按欠阻尼弹簧弹回（过冲一次、约 2%）
-const BOUNCE_IN: f32 = 0.1;
-const BOUNCE_DEPTH: f32 = 0.08;
-const BOUNCE_OMEGA: f32 = 20.0;
-const BOUNCE_ZETA: f32 = 0.4;
 /// 从 t0 到 now 过了几秒
 fn since(now: Instant, t0: Instant) -> f32 {
     now.saturating_duration_since(t0).as_secs_f32()
-}
-
-/// 点选回弹此刻的缩放比；回弹结束（振幅不足半个像素）返回 None。
-/// 缩入段以 smootherstep 收尾、速度为 0，弹回段从静止出发，两段衔接处速度连续
-fn bounce_scale(t: f32) -> Option<f32> {
-    if !t.is_finite() {
-        return None;
-    }
-    if t < BOUNCE_IN {
-        return Some(1.0 - BOUNCE_DEPTH * smootherstep(t.max(0.0) / BOUNCE_IN));
-    }
-    let t = t - BOUNCE_IN;
-    if (-BOUNCE_ZETA * BOUNCE_OMEGA * t).exp() < 0.02 {
-        return None;
-    }
-    Some(1.0 + crate::motion::spring::respond(-BOUNCE_DEPTH, 0.0, BOUNCE_OMEGA, BOUNCE_ZETA, t).0)
 }
 
 /// 一次点选回弹：被点中的项与点中的时刻，点下就开始。设置里的协议、模型、搜索、入口、头像形状与对话记录共用
@@ -50,7 +29,7 @@ impl Press {
 
     /// 被点中的项此刻的缩放比；回弹已结束返回 None
     pub(crate) fn scale(&self, now: Instant) -> Option<f32> {
-        bounce_scale(since(now, self.at))
+        press_bounce(since(now, self.at))
     }
 }
 
@@ -135,22 +114,5 @@ pub(crate) fn paint_bright_rect(pane: &mut Pane, r: Rect<Px>, radius: f32, color
     match glass {
         Some(g) => crate::gpu::paint_glass_rect(pane, g, r, radius, 1.0, color, alpha),
         None => pane.draw_slab(Slab::new(r).fill(alpha_linear(color, color.a * alpha)).radii(Radii::all(Px(radius)))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bounce_scale;
-
-    /// 点选回弹：缩进去、弹回时略微过冲一次，然后结束
-    #[test]
-    fn bounce_dips_then_springs_back_and_ends() {
-        assert_eq!(bounce_scale(0.0), Some(1.0));
-        let low = bounce_scale(0.1).unwrap();
-        assert!(low < 0.93, "缩进去：{low}");
-        let over = (0..60).filter_map(|k| bounce_scale(0.1 + k as f32 / 120.0)).fold(0.0_f32, f32::max);
-        assert!(over > 1.0 && over < 1.04, "弹回时略微过冲：{over}");
-        assert_eq!(bounce_scale(2.0), None, "回弹结束");
-        assert_eq!(bounce_scale(f32::NAN), None);
     }
 }

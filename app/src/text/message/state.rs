@@ -191,4 +191,6 @@ pub(crate) struct BarSpot {
     pub(crate) under: Cell<Option<silky_flat::Point<silky_flat::Px>>>,
     pub(crate) bar: Cell<Option<silky_flat::Rect<silky_flat::Px>>>,
     pub(crate) pressed: Cell<Option<silky_flat::Rect<silky_flat::Px>>>,
+    /// 工具栏太宽时，从靠消息的一端横向滚过的距离。
+    pub(crate) scroll: Cell<f32>,
 }

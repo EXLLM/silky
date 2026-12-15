@@ -12,7 +12,7 @@ use super::*;
 pub(super) enum DiskJob {
     /// 启动时读到的设置：之后保存时据此判断哪些字段是这个实例改的（见 merge_settings）
     SettingsLoaded(Box<Settings>),
-    /// 设置的最新快照：到了写盘线程才转成 JSON，拖动滑块时不占 UI 线程
+    /// 设置的最新快照，到了写盘线程才转成 JSON
     Settings(PathBuf, Box<Settings>),
     /// 对话的最新快照：到了写盘线程才转成 JSON。长对话有几十 MB，每发一条消息、每收完一条回复都要存，
     /// 放在 UI 线程上就是一次看得见的卡顿；排队期间又有新快照的话这一份连转都不用转
@@ -62,7 +62,7 @@ pub(super) fn merge_settings(base: Option<&Value>, ours: &Value, path: &Path) ->
     if serde_json::from_value::<Settings>(merged.clone()).is_ok() { merged } else { ours.clone() }
 }
 
-/// 写请求到了先不动手，等这么久没有新的（QUIET）或者攒满 HOLD 再写：拖滑块时设置每帧来一份快照，
+/// 写请求到了先不动手，等这么久没有新的（QUIET）或者攒满 HOLD 再写。
 /// agent 走一步对话要存好几次（回复收尾、这一轮结束、调用有了结果），几十 MB 的对话文件每次都要整个重写、fsync 一遍。
 /// 攒下的同一文件只写最新的一份。崩溃时最多丢 HOLD 这么久的改动；Flush（退出前、切到后台）不等
 pub(super) const QUIET: Duration = Duration::from_millis(300);

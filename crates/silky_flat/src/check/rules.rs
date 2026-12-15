@@ -32,6 +32,64 @@ pub(super) fn y(s: &Stage, id: u64) -> f32 {
 }
 
 #[test]
+fn ellipsis_keeps_original_paragraph_inks() {
+    use crate::frame::Span;
+    use crate::text::TextEngine;
+    static A: Type = ty(14., Ink(1)).ellipsis();
+    static B: Type = ty(14., Ink(2)).bold();
+    static C: Type = ty(14., Ink(3));
+    let mut te = TextEngine::new(typesetter());
+    let text = "aaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbb\nc";
+    let spans = [Span { len: 19, ty: &A }, Span { len: 19, ty: &B }, Span { len: 1, ty: &C }];
+    let shaped = te.shape(1, text, &A, &spans);
+    let laid = shaped.laid(Some(42.), &te);
+    assert_eq!(laid.lines.len(), 3);
+    assert!(laid.lines[..2].iter().all(|l| l.text.ends_with('…')));
+    let mut colors = Vec::new();
+    laid.glyphs((&A).into(), &shaped.inks, 42., |g| colors.push(g.ink));
+    colors.dedup();
+    assert_eq!(colors, [Ink(1), Ink(2), Ink(3)]);
+}
+
+#[test]
+fn multiple_resized_text_rows_match_fresh_paint() {
+    static LABEL: Skin = block().h(20.);
+    static T: Type = ty(13., Ink(1)).single();
+    let mut s = stage();
+    for (k, words) in [["a", "unchanged", "b"], ["longer", "unchanged", "long"], ["x", "unchanged", "yy"]].iter().enumerate() {
+        let view = |ui: &mut Ui<()>| ui.node(&ROOT, 0, |ui| {
+            for w in words { ui.text(&LABEL, &T, w); }
+        });
+        s.show(k as f64, true, view);
+        let mut reference = stage();
+        reference.g.seen.clone_from(&s.g.seen);
+        reference.show(k as f64, true, view);
+        for i in 0..4 {
+            assert_eq!(s.e.span(i), reference.e.span(i));
+        }
+        assert_eq!(s.e.layer.borrow().insts, reference.e.layer.borrow().insts);
+    }
+}
+
+#[test]
+fn relative_inset_moves_only_the_target() {
+    let mut s = stage();
+    s.show(0.0, true, |ui| {
+        let mut shifted = LINE;
+        shifted.l.inset.left = Px(17.0).into();
+        shifted.l.inset.top = Px(9.0).into();
+        let shifted = ui.styled(shifted);
+        ui.node(&ROOT, 0, |ui| {
+            ui.leaf(shifted, 1);
+            ui.leaf(&LINE, 2);
+        });
+    });
+    let first = s.e.seen(s.e.rows()[1].id).unwrap();
+    assert_eq!(&first[..2], &[17.0, 9.0]);
+    assert_eq!(y(&s, s.e.rows()[2].id), 28.0);
+}
+
+#[test]
 fn moved_rows_glide_from_where_they_were() {
     let mut s = stage();
     let list = |on: bool| {
@@ -562,11 +620,11 @@ fn linked_bars_never_rest_two_at_once() {
 fn drawer_bar_slides_in_and_out_downward() {
     static PANEL: Skin = col().gap(8.0).w(300.0);
     static GLASS: Skin = cover();
-    for driven in [false, true] {
+    for (driven, soft) in [(false, false), (true, false), (true, true)] {
         let mut s = stage();
         let view = move |at: Option<usize>| move |ui: &mut Ui<()>| {
             ui.node(&PANEL, 0, |ui| {
-                let rest = if driven { Rest { at, driven: true, drawer: true, ..Rest::default() } } else { Rest { link: true, ..Rest::default() } };
+                let rest = if driven { Rest { at, driven: true, drawer: true, soft_entry: soft, ..Rest::default() } } else { Rest { link: true, ..Rest::default() } };
                 ui.bar_drawn(&GLASS, rest, |_, _| {});
                 for i in 0..2 {
                     ui.node(&LINE, i, |ui| ui.cell(4.0));
@@ -585,11 +643,15 @@ fn drawer_bar_slides_in_and_out_downward() {
         s.step(0.0);
         s.step(0.04);
         let (top, h, alpha) = bar(&s);
-        assert!(top == 28.0 && h > 0.0 && h < 18.0 && alpha > 0.99, "{driven} 从顶上往下抽出来：{top} {h} {alpha}");
+        assert!(top == 28.0 && h > 0.0 && h < 18.0, "{driven} 从顶上往下抽出来：{top} {h}");
+        assert!(if soft { alpha > 0.0 && alpha < 0.5 } else { alpha > 0.99 });
         assert_eq!(whole(&s), 20.0, "{driven} 不压扁");
         assert!((s.e.drawn(1).0.bounds.bottom().0 - 28.0 - h).abs() < 0.5, "{driven} 条的底边贴着露出来的底边");
         s.step(0.08);
         assert!(bar(&s).1 > h, "{driven} 一直往下长：{:?}", bar(&s));
+        if soft {
+            assert!(bar(&s).2 > alpha);
+        }
         s.step(2.0);
         assert_eq!(bar(&s), (28.0, 20.0, 1.0), "{driven}");
         // 离开：底边不动、顶边往下赶上去，一直全亮，滑完了才不亮
@@ -598,12 +660,205 @@ fn drawer_bar_slides_in_and_out_downward() {
         s.step(3.0);
         s.step(3.04);
         let (top, h, alpha) = bar(&s);
-        assert!(top > 28.5 && (top + h - 48.0).abs() < 0.5 && h > 2.0 && alpha > 0.99, "{driven} 往下滑出去：{:?}", bar(&s));
+        assert!(top > 28.5 && (top + h - 48.0).abs() < 0.5 && h > 2.0, "{driven} 往下滑出去：{:?}", bar(&s));
+        assert!(if soft { alpha > 0.0 && alpha < 1.0 } else { alpha > 0.99 });
         assert_eq!((whole(&s), s.e.drawn(1).0.bounds.top().0), (20.0, top), "{driven} 不压扁，条的顶边贴着露出来的顶边");
         s.step(3.08);
         assert!(bar(&s).0 > top && (bar(&s).0 + bar(&s).1 - 48.0).abs() < 0.5, "{driven} 一直往下：{:?}", bar(&s));
+        if soft {
+            assert!(bar(&s).2 < alpha);
+        }
         s.step(4.0);
         assert_eq!(bar(&s).2, 0.0, "{driven} 滑完了");
+    }
+}
+
+#[test]
+fn driven_bar_reappears_when_its_target_returns() {
+    static SOLID: Skin = cover().fill(Ink(2));
+    for drawer in [false, true] {
+        for returned_at in [1.2, 2.0] {
+            let mut s = stage();
+            let view = |at| move |ui: &mut Ui<()>| {
+                ui.node(&ROOT, 0, |ui| {
+                    ui.bar(&SOLID, Rest { at, driven: true, drawer, ..Rest::default() });
+                    for i in 0..2 {
+                        ui.node(&LINE, i, |ui| ui.cell(4.0));
+                    }
+                });
+            };
+            s.show(0.0, false, view(Some(0)));
+            s.step(0.8);
+            s.show(1.0, false, view(Some(1)));
+            s.step(1.08);
+            assert!((0.0..28.0).contains(&shown(&s, 1).1));
+
+            s.show(1.1, false, view(None));
+            s.step(returned_at);
+            s.show(returned_at, false, view(Some(1)));
+            s.step(4.0);
+            assert_eq!(shown(&s, 1), (0.0, 28.0, 300.0, 20.0, 1.0), "drawer={drawer}, returned_at={returned_at}");
+        }
+    }
+}
+
+#[test]
+fn drawer_bar_uncovers_its_shadow_before_it_settles() {
+    static PANEL: Skin = col().gap(8.0).w(300.0);
+    static BAR: Skin = cover().fill(Ink(1)).shadows(&[Shadow { ink: Ink(2), dx: 0.0, dy: 2.0, blur: 4.0, spread: 0.0, outer: false }]);
+    let mut s = stage();
+    s.show(0.0, false, |ui| {
+        ui.node(&PANEL, 0, |ui| {
+            ui.bar(&BAR, Rest { drawer: true, ..Rest::default() });
+            ui.node(&LINE, 0, |ui| ui.cell(4.0));
+            ui.node(&LINE, 1, |ui| ui.cell(4.0));
+        });
+    });
+    s.e.hover(Some(Point::new(100.0, 38.0)), 0.0);
+    s.step(0.0);
+    s.step(0.04);
+    assert_eq!(s.e.drawn(1).2.unwrap().bounds.top(), Px(28.0));
+    let uncovered = (6..125).any(|frame| {
+        s.step(f64::from(frame) * 0.008);
+        let (d, _, clip) = s.e.drawn(1);
+        clip.is_some_and(|c| d.bounds.top() - c.bounds.top() > Px(10.0) && c.bounds.bottom() - d.bounds.bottom() > Px(12.0))
+    });
+    assert!(uncovered, "上下两边的投影应在落定前露出");
+    s.step(1.0);
+    assert!(s.e.drawn(1).2.is_none());
+
+    s.e.hover(None, 1.0);
+    s.step(1.0);
+    let (d, _, clip) = s.e.drawn(1);
+    assert!(clip.unwrap().bounds.bottom() - d.bounds.bottom() > Px(12.0), "收起的第一帧保留原有投影");
+    s.step(1.2);
+    let (d, _, clip) = s.e.drawn(1);
+    assert!(clip.unwrap().bounds.bottom() < d.bounds.bottom(), "收起时投影随亮条一起裁掉");
+}
+
+#[test]
+fn linked_bar_shadow_follows_the_handoff_and_reverses_without_a_jump() {
+    use crate::flat::flat_kind;
+
+    static SHADOWED: Skin = cover().fill(Ink(1)).shadows(&[Shadow { ink: Ink(2), dx: 0.0, dy: 2.0, blur: 4.0, spread: 0.0, outer: true }]);
+    static PLAIN: Skin = cover().fill(Ink(1));
+    for nested in [false, true] {
+        let mut s = stage();
+        let rest = Rest { link: true, soft_entry: true, ..Rest::default() };
+        s.show(0.0, false, |ui| {
+            ui.node(&ROOT, 0, |ui| {
+                ui.bar(&SHADOWED, rest);
+                if nested {
+                    ui.node(&LINE, 0, |ui| ui.cell(4.0));
+                    ui.node(&ROOT, 1, |ui| {
+                        ui.bar(&PLAIN, rest);
+                        ui.node(&LINE, 0, |ui| ui.cell(4.0));
+                    });
+                } else {
+                    ui.bar(&PLAIN, Rest { alt: true, ..rest });
+                    ui.node(&LINE, 0, |ui| ui.cell(4.0));
+                    ui.node(&LINE, 1, |ui| ui.cell_alt(4.0));
+                }
+            });
+        });
+        let alpha = |s: &Stage, row| {
+            let layer = s.e.layer.borrow();
+            let slot = s.e.slot_of(row);
+            let inst = layer.insts.iter().find(|i| i.node == slot && i.kind() == flat_kind::SHADOW).unwrap();
+            layer.paints[inst.paint() as usize].fill[3]
+        };
+        let hover = |s: &mut Stage, y, now| {
+            s.e.hover(Some(Point::new(100.0, y)), now);
+            s.step(now);
+        };
+        let destination = if nested { 4 } else { 2 };
+        hover(&mut s, 10.0, 0.0);
+        s.step(0.8);
+        let full = alpha(&s, 1);
+        assert!(full > 0.0);
+        hover(&mut s, 38.0, 1.0);
+        assert_eq!(alpha(&s, destination), full);
+        s.step(1.1);
+        assert!((full * 0.8..full).contains(&alpha(&s, destination)), "起步时只淡掉少量阴影");
+        s.step(1.18);
+        let mid = alpha(&s, destination);
+        assert!((mid - full * 0.5).abs() < 1e-5);
+        if nested {
+            assert_eq!(alpha(&s, 1), mid, "交接时可见的外框画同一份阴影");
+        }
+        hover(&mut s, 10.0, 1.18);
+        assert_eq!(alpha(&s, 1), mid);
+        s.step(2.0);
+        assert_eq!(alpha(&s, 1), full);
+        hover(&mut s, 38.0, 3.0);
+        s.step(3.32);
+        let tail = alpha(&s, destination);
+        assert!(tail > 0.0 && tail < full * 0.03, "收尾时只剩很淡的阴影");
+        s.step(3.36);
+        assert_eq!(alpha(&s, destination), 0.0);
+    }
+}
+
+#[test]
+fn soft_linked_bar_unfolds_and_keeps_its_current_shape_on_handoff() {
+    static PAGE: Skin = col().w(300.0).gap(30.0);
+    static PANEL: Skin = col().w_full().pad(20.0).hidden();
+    static SHADOWED: Skin = cover().fill(Ink(1)).shadows(&[Shadow { ink: Ink(2), dx: 0.0, dy: 2.0, blur: 4.0, spread: 0.0, outer: false }]);
+    for drawn in [false, true] {
+        let mut s = stage();
+        s.show(0.0, false, |ui| {
+            ui.node(&PAGE, 0, |ui| {
+                for i in 0..2 {
+                    ui.node(&PANEL, i, |ui| {
+                        let rest = Rest { link: true, soft_entry: true, ..Rest::default() };
+                        ui.bar_with(&SHADOWED, rest, drawn.then_some(|_: &Drawn, _: &mut Pane| {}));
+                        ui.node(&LINE, 0, |ui| ui.cell(8.0));
+                    });
+                }
+            });
+        });
+        let (first, second) = (2, 5);
+        let opacity = |s: &Stage, i| {
+            let (bar, node_opacity, _) = s.e.drawn(i);
+            if drawn { bar.alpha * node_opacity } else { node_opacity }
+        };
+        let hover = |s: &mut Stage, y: f32, t| {
+            s.e.hover(Some(Point::new(100.0, y)), t);
+            s.step(t);
+        };
+        hover(&mut s, 30.0, 0.0);
+        assert_eq!(opacity(&s, first), 0.0);
+        s.step(0.04);
+        let early = s.e.drawn(first).0.bounds;
+        assert!(opacity(&s, first) < 0.2);
+        s.step(0.08);
+        let (bar, _, cut) = s.e.drawn(first);
+        let entering = opacity(&s, first);
+        assert!((0.3..0.9).contains(&entering));
+        assert!(bar.bounds.height > early.height && bar.bounds.height < Px(20.0));
+        assert!(bar.bounds.width > early.width && bar.bounds.width < Px(260.0));
+        assert!((15.0..20.0).contains(&bar.bounds.top().0));
+        let clip = cut.expect("亮条由面板裁切").bounds;
+        assert_eq!((clip.top().0, clip.bottom().0), (0.0, 60.0));
+
+        hover(&mut s, 120.0, 0.08);
+        // 交给下一条时仍沿用原来的亮度，之后一起走到终点。
+        assert!((opacity(&s, second) - entering).abs() < 0.01);
+        let transferred = s.e.drawn(second).0.bounds;
+        assert!((transferred.top() - bar.bounds.top()).abs() < Px(0.01));
+        assert_eq!(transferred.size(), bar.bounds.size());
+        s.step(1.0);
+        assert_eq!(opacity(&s, second), 1.0);
+        assert_eq!(s.e.drawn(second).0.bounds.height, Px(20.0));
+        s.e.hover(None, 1.0);
+        s.step(1.0);
+        s.step(1.04);
+        let fading = opacity(&s, second);
+        let fading_bounds = s.e.drawn(second).0.bounds;
+        assert!((0.0..1.0).contains(&fading));
+        hover(&mut s, 120.0, 1.04);
+        assert!((opacity(&s, second) - fading).abs() < 0.01);
+        assert_eq!(s.e.drawn(second).0.bounds, fading_bounds);
     }
 }
 
@@ -1050,6 +1305,25 @@ fn swapped_text_wraps_at_the_width_it_was_measured_in() {
 }
 
 #[test]
+fn reopening_during_a_text_resize_uses_the_new_text_size() {
+    static WORD: Skin = block();
+    const LONG: &str = "换过的文字需要在设置抽屉里按它的自然高度折行，这一段足够长，重新打开之后必须显示完整的内容";
+    let word = |t: &'static str| move |ui: &mut Ui<()>| ui.node(&ROOT, 0, |ui| ui.swap(&WORD, &T1, t, false));
+    crate::text_fx::set_text_fx(crate::text_fx::TextFx { swap: true, ..Default::default() });
+    let mut s = stage();
+    s.show(0.0, false, word("一行"));
+    s.show(1.0, false, word(LONG));
+    s.step(1.05);
+    assert!(s.e.words(1).and_then(|w| w.swap).is_some_and(|sw| sw.resize.is_some()));
+
+    let mut fresh = stage();
+    fresh.show(1.06, false, word(LONG));
+    s.e.restart();
+    s.show(1.06, false, word(LONG));
+    assert_eq!(s.e.out(1), fresh.e.out(1));
+}
+
+#[test]
 fn duplicate_keys_pair_in_order_and_nothing_leaks() {
     let mut s = stage();
     let many = |n: usize| {
@@ -1098,4 +1372,167 @@ fn even_wrap_spreads_items_over_the_same_number_of_lines() {
     };
     assert_eq!(rows_of(false), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0], "依次排满：三、三、一");
     assert_eq!(rows_of(true), [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0], "行数不变，摊成三、二、二");
+}
+
+/// 120 Hz 展开/收起，下方是整棵子树或多个直接兄弟。只计时动画帧。
+#[test]
+#[ignore]
+fn fold_frame_cost() {
+    static BODY: Skin = block().h(122.6);
+    static CELL: Skin = block().h(1.0);
+    for (count, direct) in [(0, false), (1000, false), (10000, false), (1000, true), (4000, true)] {
+        let mut s = Stage::new(typesetter(), 1.5, [400.0, 400.0]);
+        let view = |open| move |ui: &mut Ui<()>| {
+            ui.node(&ROOT, 0, |ui| {
+                ui.fold(&FOLD, 1, open, |ui| ui.leaf(&BODY, 0));
+                let cells = |ui: &mut Ui<()>| {
+                    for i in 0..count {
+                        ui.leaf(&CELL, i + 2);
+                    }
+                };
+                if direct { cells(ui) } else { ui.node(&NOTE, 2, cells) }
+            });
+        };
+        s.show(0.0, true, view(false));
+        let mut samples = Vec::new();
+        for k in 1..=32 {
+            s.show(k as f64, false, view(k % 2 == 1));
+            for frame in 1..=20 {
+                let before = s.e.computed;
+                let start = std::time::Instant::now();
+                s.step(k as f64 + frame as f64 / 120.0);
+                let elapsed = start.elapsed().as_nanos();
+                if k > 2 && s.e.computed != before {
+                    samples.push(elapsed);
+                }
+            }
+        }
+        samples.sort_unstable();
+        let n = samples.len();
+        println!("cells={count} direct={direct} frames={n} p50={}ns p95={}ns", samples[n / 2], samples[n * 95 / 100]);
+    }
+}
+
+#[test]
+fn folded_siblings_keep_spacing_and_clear_subpixel_offsets() {
+    static BODY: Skin = block().h(122.6);
+    static CELL: Skin = block().h(12.0);
+    let mut s = Stage::new(typesetter(), 1.5, [400.0, 1000.0]);
+    let view = |open| move |ui: &mut Ui<()>| {
+        ui.node(&ROOT, 0, |ui| {
+            ui.fold(&FOLD, 1, open, |ui| ui.leaf(&BODY, 0));
+            for key in 2..34 {
+                ui.leaf(&CELL, key);
+            }
+        });
+    };
+    s.show(0.0, true, view(false));
+    for (start, open) in [(1.0, true), (3.0, false), (5.0, true)] {
+        s.show(start, false, view(open));
+        let mut fractional = false;
+        for frame in 1..=120 {
+            s.step(start + frame as f64 / 120.0);
+            let end = s.e.rows().len();
+            let y = |i: usize| s.e.seen(s.e.rows()[i].id).unwrap()[1];
+            let first = y(end - 32);
+            fractional |= (first - first.round()).abs() > 0.01;
+            for i in end - 32..end {
+                assert!((y(i) - first - (i + 32 - end) as f32 * 30.0).abs() < 1e-3);
+                if frame == 120 {
+                    assert_eq!(s.e.part(i).y.0, 0.0);
+                }
+            }
+        }
+        assert!(fractional);
+    }
+}
+
+#[test]
+fn reordered_duplicates_keep_fifo_slots() {
+    static ROOT: Skin = col();
+    static CELL: Skin = block().h(10.0);
+    let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+    let write = |s: &mut Stage, keys: &[u64]| {
+        s.e.write(0.0, true, |ui| {
+            ui.node(&ROOT, 0, |ui| {
+                for &key in keys {
+                    ui.leaf(&CELL, key);
+                }
+            });
+        });
+        (1..=keys.len()).map(|i| s.e.slot_of(i)).collect::<Vec<_>>()
+    };
+    let old = write(&mut s, &[1, 2, 1, 3, 2, 1]);
+    let new = write(&mut s, &[2, 1, 2, 3]);
+    assert_eq!(new, [old[1], old[0], old[4], old[3]]);
+    let more = write(&mut s, &[1, 2, 1, 2, 3, 1]);
+    assert_eq!([more[0], more[1], more[3], more[4]], [old[0], old[1], old[4], old[3]]);
+    assert_ne!(more[2], more[5]);
+}
+
+#[test]
+fn restart_and_recycle_during_shift() {
+    static ROOT: Skin = col();
+    static CELL: Skin = block().h(10.0).slide(1.0, crate::Curve::LINEAR);
+    let mut s = Stage::new(typesetter(), 1.0, [400.0, 300.0]);
+    let write = |s: &mut Stage, dx: Option<f32>| {
+        s.e.write(0.0, false, |ui| {
+            ui.node(&ROOT, 0, |ui| {
+                if let Some(x) = dx {
+                    ui.node(&CELL, 1, |ui| ui.shift(x, 0.0));
+                }
+            });
+        });
+    };
+    write(&mut s, Some(0.0));
+    s.e.begun();
+    let slot = s.e.slot_of(1);
+    write(&mut s, Some(10.0));
+    write(&mut s, None);
+    write(&mut s, Some(0.0));
+    assert_eq!(s.e.slot_of(1), slot);
+    write(&mut s, Some(20.0));
+    assert!(s.e.tick(0.1).more);
+    s.e.restart();
+    assert!(!s.e.tick(0.2).more);
+    s.e.begun();
+    write(&mut s, Some(30.0));
+    assert!(s.e.tick(0.3).more);
+    assert!(!s.e.tick(2.0).more);
+}
+
+#[test]
+fn sparse_pose_edits_and_reindex_match_fresh() {
+    static CELL: Skin = block().h(10.0).fill(Ink(1));
+    static ALT: Skin = block().h(12.0).fill(Ink(2));
+    let mut s = stage();
+    // 交替走复用、超过内联容量、末行样式变动、容器分组改变与重排。
+    for (step, (changed, group, alt, rotate)) in [
+        (0, false, false, false), (1, false, false, false), (1, true, false, false),
+        (16, true, false, false), (0, true, false, false), (17, true, false, false),
+        (16, false, true, false), (1, false, true, true), (0, false, true, true),
+        (1, true, true, true), (0, false, false, false),
+    ].into_iter().enumerate() {
+        let view = |ui: &mut Ui<()>| {
+            ui.node(&ROOT, 0, |ui| {
+                if group {
+                    ui.shift(2.0, -3.0);
+                    ui.opacity(0.75);
+                }
+                for i in 0..24 {
+                    let key = if rotate { (i + 1) % 24 } else { i };
+                    ui.node(if alt && i == 23 { &ALT } else { &CELL }, key, |ui| {
+                        if i < changed {
+                            ui.shift(1.5, 0.0);
+                            ui.opacity(0.5);
+                        }
+                    });
+                }
+            });
+        };
+        let mut fresh = stage();
+        fresh.show(0.0, true, view);
+        s.show(0.0, true, view);
+        assert_eq!(super::stage::differ(&s.e, &fresh.e), None, "step {step}");
+    }
 }

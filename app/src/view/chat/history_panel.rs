@@ -4,9 +4,9 @@
 //! 点编辑时这一页的内容收起，改标题的那一页自上而下展开。
 //!
 //! 两块平表（见 view/widgets）：抽屉的内容由 panel 写，编辑卡片由 cards 写（它伸出抽屉、浮在遮罩上，根视图另外摆）。
-//! 滚动、行的入场、亮条与灰条的滑动、标题跟着灰条染色都由引擎走，这里只有拖动的弹簧在动时才逐帧重写
+//! 滚动、行的入场、亮条与灰条的滑动、标题跟着灰条染色都由引擎走，拖动和删除补位时逐帧更新行的位移
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use silky_flat::*;
@@ -18,6 +18,7 @@ use super::swipe::{Card, Swipe};
 use crate::data::store::{now_ms, Conversation, Store, Surface};
 use crate::gpu::{paint_glass_fill, paint_glass_rect, paint_glass_slices, GlassLook, GlassShape, GlassSlice};
 use crate::i18n::{tr, trf};
+use crate::motion::spring::{smooth_or_critical, Spring};
 use crate::theme::{bar_glass, bright_fill, current_theme, look, selected_bg_fill, selected_bg_glass};
 use crate::util::{mix, smootherstep};
 use crate::view::widgets::{
@@ -44,8 +45,9 @@ const LIST_SHADOW: f32 = 40.0;
 const EDGE_FADE: f32 = LIST_SHADOW;
 /// 滚动途中排队入场最多等多久：滚到哪、哪里的行马上接着入场
 const LIST_LAG: f32 = 0.15;
-/// 列表上方还有标题、按钮：打开那一波里第一行排在它们后面（搜索框与按钮同一拍）
-const WAVE_BASE: f32 = 2.0;
+/// 删除时先把这一行拉出右缘，再收拢留下的空位。用较软的弹簧减缓起步。
+const EXIT_OMEGA: f32 = 9.0;
+const REFLOW_OMEGA: f32 = 10.5;
 /// 行与行之间的间距（页面自定义里的“对话行的间距”，关掉时为 0，行紧挨着）
 fn row_gap() -> f32 {
     let p = look();
@@ -75,14 +77,6 @@ const PAGE_LIFT: f32 = 8.0;
 /// 横着划时手抖一下不会离开或换行
 const GRIP_SLACK: f32 = 12.0;
 const GRIP_INSET: f32 = 10.0;
-
-/// 列表内容坐标 y 落在第几行上（离那一行的上下缘至少 inset）；落在行间空隙或列表之外时为 None
-fn row_at(y: f32, inset: f32) -> Option<usize> {
-    let pitch = row_pitch();
-    let i = (y / pitch).floor();
-    let within = y - i * pitch;
-    (i >= 0.0 && within >= inset && within <= ROW_H - inset).then_some(i as usize)
-}
 
 /// 相对时间：一个月内说“几分钟前 / 昨天 / 几天前”，更早的给出日期（UTC）
 pub(crate) fn relative_time(then_ms: u64, now_ms: u64) -> String {
@@ -162,6 +156,9 @@ fn smooth_slices(rows: &[(usize, f32, f32)], cut: impl Fn(usize) -> f32, mid: im
     let mut out = Vec::new();
     for &(i, dx, alpha) in rows {
         let (top, bottom, mid) = (cut(i), cut(i + 1), mid(i));
+        if bottom <= top {
+            continue;
+        }
         // 中线以上与上一行过渡、以下与下一行过渡；没有画出来的相邻行（视口外）按同样的不透明度算
         let up = i.checked_sub(1).and_then(alpha_of).unwrap_or(alpha);
         let down = alpha_of(i + 1).unwrap_or(alpha);
@@ -210,6 +207,90 @@ impl CardRoom {
     }
 }
 
+/// 已经进回收站的对话行。先滑出右缘，再逐步收拢它留下的空位。
+struct ExitingRow {
+    id: u64,
+    index: usize,
+    title: Str,
+    sub: String,
+    warn: f32,
+    motion: DeleteMotion,
+}
+
+struct DeleteMotion {
+    slide: Spring,
+    reflow: Spring,
+}
+
+impl DeleteMotion {
+    fn new(from: f32, width: f32, now: f64) -> Self {
+        let (damping, omega) = smooth_or_critical(EXIT_OMEGA);
+        let mut slide = Spring::rest(from, omega, damping, 0.05).landing(40.0);
+        slide.aim(width.max(from), now);
+
+        // 横向收尾停稳后，才让下面的行由静止开始上移。收尾平滑接到零速度和零加速度。
+        let (damping, omega) = smooth_or_critical(REFLOW_OMEGA);
+        let mut reflow = Spring::rest(0.0, omega, damping, 0.001).landing(0.16);
+        reflow.aim(1.0, slide.settle().max(now));
+        Self { slide, reflow }
+    }
+
+    fn x(&self, now: f64, width: f32) -> f32 {
+        if self.slide.settled(now) { self.slide.goal().max(width) } else { self.slide.value(now) }
+    }
+}
+
+/// 平表仍按等高行排版，高亮条沿用原来的行号。收拢的距离同时用于位移、命中和玻璃切片。
+#[derive(Clone)]
+struct RowSpacing {
+    pitch: f32,
+    folds: SmallVec<[(usize, f32); 4]>,
+}
+
+impl RowSpacing {
+    fn new(exiting: &[ExitingRow], now: f64) -> Self {
+        let pitch = row_pitch();
+        let folds = exiting.iter().filter_map(|row| {
+            let closed = row.motion.reflow.value(now);
+            (closed > 0.0).then_some((row.index, closed * pitch))
+        }).collect();
+        Self { pitch, folds }
+    }
+
+    fn shift(&self, i: usize) -> f32 {
+        self.folds.iter().take_while(|&&(at, _)| at < i).map(|&(_, amount)| amount).sum()
+    }
+
+    fn top(&self, i: usize) -> f32 {
+        i as f32 * self.pitch - self.shift(i)
+    }
+
+    /// 把动画中的内容坐标还原到等高的位置，再判断是否落在行内。
+    fn at(&self, mut y: f32, inset: f32) -> Option<usize> {
+        for &(i, amount) in &self.folds {
+            if y < (i + 1) as f32 * self.pitch - amount {
+                break;
+            }
+            y += amount;
+        }
+        let i = (y / self.pitch).floor();
+        let within = y - i * self.pitch;
+        (i >= 0.0 && within >= inset && within <= ROW_H - inset).then_some(i as usize)
+    }
+}
+
+/// 把记录中的行号映射到还保留退场行的列表里。
+fn visible_index(index: usize, exiting: &[ExitingRow]) -> usize {
+    let mut i = index;
+    for row in exiting {
+        if row.index > i {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 pub(crate) struct HistoryPanel {
     pub(crate) flat: Flat<World>,
     /// 编辑卡片的界面：根视图把它放在抽屉右缘（或整个窗口）的裁剪区里
@@ -223,6 +304,7 @@ pub(crate) struct HistoryPanel {
     hover: Option<u64>,
     /// 向右拖动编辑：拖动中的行与编辑卡片。写表时按时刻推进
     swipe: RefCell<Swipe>,
+    exiting: RefCell<Vec<ExitingRow>>,
     /// 编辑卡片上的改名框：卡片拉出来时填上那个对话此刻的标题
     pub(super) rename: Edit,
     /// 改名框填的是哪个对话的；None 为下次拉出时重新填
@@ -232,7 +314,7 @@ pub(crate) struct HistoryPanel {
     /// 点选回弹过几次
     kicks: u8,
     /// 重新打开过几次：亮条、灰条直接落到位
-    snap: u16,
+    snap: Cell<u16>,
     /// 换过几批内容（换了项目）：列表从头入场
     batch: u64,
     /// 这一批不等打开抽屉时的那段延迟
@@ -255,11 +337,12 @@ impl HistoryPanel {
             current: None,
             hover: None,
             swipe: RefCell::new(Swipe::new()),
+            exiting: RefCell::new(Vec::new()),
             rename: Edit::line(""),
             rename_for: None,
             editing: None,
             kicks: 0,
-            snap: 0,
+            snap: Cell::new(0),
             batch: 0,
             prompt: false,
             room: CardRoom::default(),
@@ -283,6 +366,7 @@ impl HistoryPanel {
     pub(super) fn searched(w: &mut World, _: &mut Fx<World>) {
         let text = w.history.search.text.clone();
         w.store.set_filter(&text);
+        w.history.exiting.get_mut().clear();
         w.history.scroll.jump_top();
         w.history.hover = None;
     }
@@ -291,8 +375,9 @@ impl HistoryPanel {
     pub(crate) fn on_open(&mut self) {
         let searching = !self.search.text.is_empty();
         self.pull.get_mut().reset(searching);
+        self.exiting.get_mut().clear();
         self.hover = None;
-        self.snap = self.snap.wrapping_add(1);
+        self.snap.set(self.snap.get().wrapping_add(1));
         self.prompt = false;
     }
 
@@ -312,6 +397,7 @@ impl HistoryPanel {
 
     /// 设置里换了项目（选项目的芯片在设置里，见 scope_settings.rs）：列表回到顶上，看得见的行马上自上而下依次落下
     pub(crate) fn scope_changed(&mut self) {
+        self.exiting.get_mut().clear();
         self.scroll.jump_top();
         self.batch += 1;
         self.prompt = true;
@@ -373,6 +459,42 @@ impl HistoryPanel {
         if let Some(id) = self.done() {
             fx.later(move |w, fx| w.history_delete(id, fx));
         }
+    }
+
+    pub(in crate::view) fn animate_delete(&mut self, id: u64, store: &Store) {
+        let Some(index) = store.position(id) else { return };
+        let Some(c) = store.get(id) else { return };
+        let width = f32::from(self.scroll.area().width);
+        if !self.shown || width <= 0.0 {
+            return;
+        }
+        let swipe = self.swipe.get_mut();
+        let motion = DeleteMotion::new(swipe.offset(id), width, crate::motion::spring::now());
+        let exiting = self.exiting.get_mut();
+        let index = visible_index(index, exiting);
+        let at = exiting.partition_point(|row| row.index < index);
+        exiting.insert(at, ExitingRow { id, index, title: c.shown_title(), sub: subtitle(store, c, now_ms()), warn: swipe.progress_of(id), motion });
+        if self.hover == Some(id) {
+            self.hover = None;
+        }
+    }
+
+    fn step_exits(&self, store: &Store, now: f64) -> (bool, bool) {
+        let mut exiting = self.exiting.borrow_mut();
+        let mut removed = 0;
+        exiting.retain_mut(|row| {
+            if row.motion.reflow.settled(now) || store.get(row.id).is_some() {
+                removed += 1;
+                return false;
+            }
+            row.index -= removed;
+            true
+        });
+        let compacted = removed > 0;
+        if compacted {
+            self.snap.set(self.snap.get().wrapping_add(1));
+        }
+        (!exiting.is_empty(), compacted)
     }
 
     /// 点“编辑”：这一页收起，改标题的那一页展开，改名框聚焦、全选
@@ -437,8 +559,10 @@ impl HistoryPanel {
         let area = self.scroll.area();
         let y = f32::from(pos.y - area.y) + self.scroll.pos();
         let swipe = self.swipe.borrow();
+        let exiting = self.exiting.borrow();
+        let spacing = RowSpacing::new(&exiting, crate::motion::spring::now());
         if let Some((id, i)) = swipe.id.and_then(|id| Some((id, store.position(id)?))) {
-            let top = i as f32 * row_pitch();
+            let top = spacing.top(visible_index(i, &exiting));
             if (top - GRIP_SLACK..=top + ROW_H + GRIP_SLACK).contains(&y) {
                 return Some((id, swipe.title.clone()));
             }
@@ -446,7 +570,12 @@ impl HistoryPanel {
         if !area.contains(&pos) {
             return None;
         }
-        let c = store.nth(row_at(y, GRIP_INSET)?)?;
+        let i = spacing.at(y, GRIP_INSET)?;
+        let at = exiting.partition_point(|row| row.index < i);
+        if exiting.get(at).is_some_and(|row| row.index == i) {
+            return None;
+        }
+        let c = store.nth(i - at)?;
         Some((c.id, c.shown_title()))
     }
 
@@ -462,7 +591,13 @@ impl HistoryPanel {
         let mut swipe = self.swipe.borrow_mut();
         let moving = swipe.step(silky_flat::now());
         let (top, off) = (f32::from(self.scroll.area().y), self.scroll.pos());
-        swipe.locate(|id| Some(top + store.position(id)? as f32 * row_pitch() + ROW_H * 0.5 - off));
+        let exiting = self.exiting.borrow();
+        let spacing = RowSpacing::new(&exiting, crate::motion::spring::now());
+        swipe.locate(|id| {
+            let i = store.position(id).map(|i| visible_index(i, &exiting))
+                .or_else(|| exiting.iter().find(|row| row.id == id).map(|row| row.index))?;
+            Some(top + spacing.top(i) + ROW_H * 0.5 - off)
+        });
         moving
     }
 
@@ -476,9 +611,9 @@ impl HistoryPanel {
 
     /// 键盘移动亮条、打开删除卡片时让那一行露出来
     fn reveal(&mut self, i: usize) {
-        let pitch = row_pitch();
-        let top = i as f32 * pitch;
-        self.scroll.reveal(top - 4.0, top + pitch + 4.0);
+        let spacing = RowSpacing::new(self.exiting.get_mut(), crate::motion::spring::now());
+        let top = spacing.top(i);
+        self.scroll.reveal(top - 4.0, top + spacing.pitch + 4.0);
     }
 
     /// 抽屉的键盘操作：↑↓ 移动高亮（与光标指向等价），回车打开高亮所在的对话
@@ -499,7 +634,8 @@ impl HistoryPanel {
             _ => at.map_or(0, |i| (i + 1).min(n - 1)),
         };
         self.hover = store.nth(next).map(|c| c.id);
-        self.reveal(next);
+        let i = visible_index(next, self.exiting.get_mut());
+        self.reveal(i);
     }
 
     /// 光标移出后亮条留在最后指向的行上；不画亮条时才在移出时取消（↑↓ 键已经把高亮移到别的行时不动）
@@ -536,7 +672,9 @@ impl HistoryPanel {
 fn panel(w: &World, ui: &mut Ui<World>) {
     let (h, store) = (&w.history, &w.store);
     let page = look();
-    if h.step(store) {
+    let frame = crate::motion::spring::now();
+    let (exiting, compacted) = h.step_exits(store, frame);
+    if h.step(store) || exiting {
         ui.again();
     }
     // 上拉搜索开着时“新建对话”能拖、搜索框收在它里面（见 pull.rs）
@@ -560,7 +698,7 @@ fn panel(w: &World, ui: &mut Ui<World>) {
             if room > 0.0 {
                 ui.shift(0.0, room);
             }
-            list(h, store, ui);
+            list(h, store, frame, compacted, ui);
         });
         ui.node(&HEAD_COL, 0, |ui| {
             if let Some((_, geo)) = &pull {
@@ -626,9 +764,11 @@ fn panel(w: &World, ui: &mut Ui<World>) {
     });
 }
 
-fn list(h: &HistoryPanel, store: &Store, ui: &mut Ui<World>) {
+fn list(h: &HistoryPanel, store: &Store, frame: f64, compacted: bool, ui: &mut Ui<World>) {
     let page = look();
-    let n = store.len();
+    let exiting = h.exiting.borrow();
+    let n = store.len() + exiting.len();
+    let spacing = RowSpacing::new(&exiting, frame);
     // 项目水波涟漪关着时，行、亮条、选中背景的玻璃都不起涟漪
     let still = !page.history_ripple;
     let glass = GlassLook::of(&store.settings.glass, Surface::Conversation).map(|g| g.still(still));
@@ -640,7 +780,8 @@ fn list(h: &HistoryPanel, store: &Store, ui: &mut Ui<World>) {
     let blend = page.history_blend;
     if let Some(g) = glass.filter(|_| merged && n > 0 && !blend) {
         let scroll = h.scroll.view();
-        ui.draw_seats(&COVER, 0, move |d, seats, w| list_glass(w, g, d.bounds, &scroll, seats, n));
+        let spacing = spacing.clone();
+        ui.draw_seats(&COVER, 0, move |d, seats, w| list_glass(w, g, d.bounds, &scroll, seats, n, &spacing));
     }
     let row_glass = glass.filter(|_| !merged && !blend);
     let bars = Bars { bar: bar_glass().filter(|_| !blend).map(|g| g.still(still)), mark: selected_bg_glass().filter(|_| !blend).map(|g| g.still(still)), shadow: !blend };
@@ -651,7 +792,10 @@ fn list(h: &HistoryPanel, store: &Store, ui: &mut Ui<World>) {
             ui.on_scroll(|_, _| {});
         }
         let mut e = entry(page.history_entry, 1.0, LIST_LAG);
-        e.delay = if h.prompt { 0.0 } else { e.delay + e.stagger * WAVE_BASE };
+        // 第一行直接用设置里的等待时间，切换项目时立即显示。
+        if h.prompt {
+            e.delay = 0.0;
+        }
         ui.entrance(h.shown, e);
         if n == 0 {
             ui.node(&CONTENT, 0, |ui| {
@@ -669,13 +813,14 @@ fn list(h: &HistoryPanel, store: &Store, ui: &mut Ui<World>) {
             });
             return;
         }
-        let content = ui.styled(CONTENT.h(n as f32 * row_pitch() - row_gap() + PANEL_PAD));
+        let content = ui.styled(CONTENT.h((spacing.top(n) - row_gap()).max(0.0) + PANEL_PAD));
         ui.node(content, 1, |ui| {
             // 玻璃合成一整块、又关了逐行滑入时各行同时随抽屉入场，其余的滚进视口时才入场，滚出后复位
+            let rows = |outer, ui: &mut Ui<World>| rows(h, store, bars, row_glass, outer, &spacing, frame, compacted, ui);
             if merged && !page.history_row_slide {
-                h.item(ui, 2, |ui| rows(h, store, bars, row_glass, &ROW_STILL, ui));
+                h.item(ui, 2, |ui| rows(&ROW_STILL, ui));
             } else {
-                ui.node(&PLAIN, 3, |ui| rows(h, store, bars, row_glass, &ROW_REVEAL, ui));
+                ui.node(&PLAIN, 3, |ui| rows(&ROW_REVEAL, ui));
             }
         });
     });
@@ -690,16 +835,19 @@ struct Bars {
 }
 
 /// 灰条、亮条与看得见的各行
-fn rows(h: &HistoryPanel, store: &Store, bars: Bars, glass: Option<GlassLook>, outer: &'static Skin, ui: &mut Ui<World>) {
+#[allow(clippy::too_many_arguments)]
+fn rows(h: &HistoryPanel, store: &Store, bars: Bars, glass: Option<GlassLook>, outer: &'static Skin, spacing: &RowSpacing, frame: f64, compacted: bool, ui: &mut Ui<World>) {
     let page = look();
     let t = current_theme();
-    let (n, pitch) = (store.len(), row_pitch());
-    let selected = h.current.and_then(|id| store.position(id));
-    let hovered = h.hover.and_then(|id| store.position(id));
+    let exiting = h.exiting.borrow();
+    let (n, pitch) = (store.len() + exiting.len(), spacing.pitch);
+    let position = |id| store.position(id).map(|i| visible_index(i, &exiting));
+    let selected = h.current.and_then(position);
+    let hovered = h.hover.and_then(position);
     let swipe = h.swipe.borrow();
-    let tall = ui.styled(block().h(n as f32 * pitch));
+    let tall = ui.styled(block().h(spacing.top(n)));
     ui.node(tall, 0, |ui| {
-        let rest = |at| Rest { at, pitch, tall: ROW_H, snap: h.snap, still: true, kicks: h.kicks, ..Rest::default() };
+        let rest = |at| Rest { at, pitch, tall: ROW_H, snap: h.snap.get(), still: true, kicks: h.kicks, ..Rest::default() };
         // 换了当前对话：灰条从旧的一项滑到新的一项，标题跟着它变蓝。灰条关掉也照滑，只是看不见
         let mark = Rest { slides: true, ..rest(selected) };
         let paint = bars.mark.filter(|_| page.gray_bar).map(|g| move |d: &Drawn, w: &mut Pane| {
@@ -707,37 +855,49 @@ fn rows(h: &HistoryPanel, store: &Store, bars: Bars, glass: Option<GlassLook>, o
         });
         ui.mark_with(if paint.is_some() { &STRIP_GLASS } else { &MARK[usize::from(page.gray_bar)] }, mark, paint);
         if page.bright_bar {
-            let bar = Rest { driven: true, drawer: true, ..rest(highlight_target(hovered, selected)) };
+            // 行号收拢时亮条已经在正确的视觉位置，接到新的行号时无需再展开。
+            let bar = Rest { driven: true, drawer: !compacted, soft_entry: true, ..rest(highlight_target(hovered, selected)) };
             let paint = bars.bar.map(|g| move |d: &Drawn, w: &mut Pane| {
                 paint_glass_rect(w, g, d.bounds, ROW_RADIUS, 1.0, bright_fill(&current_theme(), 1.0), d.alpha)
             });
             ui.bar_with(if paint.is_some() { &STRIP_GLASS } else { &BAR[usize::from(bars.shadow)] }, bar, paint);
         }
-        let seen = ui.in_view(n, pitch);
+        let mut seen = ui.in_view(n, pitch);
+        seen.end = (seen.end + spacing.folds.len()).min(n);
         let now = now_ms();
+        let from = exiting.partition_point(|row| row.index < seen.start);
+        let to = exiting.partition_point(|row| row.index < seen.end);
+        let mut leaving = exiting[from..to].iter().peekable();
+        let mut live = store.rows(seen.start - from..seen.end - to);
         let at = ui.styled(ROWS.abs(0.0, pitch * seen.start as f32).w_full().gap(row_gap()));
         ui.node(at, 1, |ui| {
-            for (_, c) in store.rows(seen) {
-                let id = c.id;
-                let sub = subtitle(store, c, now);
+            for i in seen {
+                let gone = leaving.next_if(|row| row.index == i);
+                let (id, title, sub, warn, dx) = if let Some(row) = gone {
+                    let x = row.motion.x(frame, f32::from(h.scroll.area().width));
+                    (row.id, row.title.clone(), row.sub.clone(), row.warn, x)
+                } else {
+                    let Some((_, c)) = live.next() else { continue };
+                    (c.id, c.shown_title(), subtitle(store, c, now), swipe.progress_of(c.id), swipe.offset(c.id))
+                };
                 // 向右拖动删除：行跟着位移，标题随确认卡片展开渐变成警示色（被换下、正在推回的行也一样）
-                let warn = swipe.progress_of(id);
                 ui.node(outer, id, |ui| {
-                    ui.node(&ROW, 0, |ui| {
+                    ui.node(if gone.is_some() { &ROW_EXIT } else { &ROW }, 0, |ui| {
                         ui.cell(ROW_RADIUS);
-                        ui.shift(swipe.offset(id), 0.0);
-                        ui.on_hover(move |w, _, on| w.history.hover(id, on));
-                        ui.on_drag(move |w, fx, d| {
-                            let at = fx.pane().pointer();
-                            w.history.drag(id, d.phase, at, &w.store);
-                        });
-                        ui.on_press(move |w, fx| w.history.click(id, fx));
+                        ui.shift(dx, -spacing.shift(i));
+                        if gone.is_none() {
+                            ui.on_hover(move |w, _, on| w.history.hover(id, on));
+                            ui.on_drag(move |w, fx, d| {
+                                let at = fx.pane().pointer();
+                                w.history.drag(id, d.phase, at, &w.store);
+                            });
+                            ui.on_press(move |w, fx| w.history.click(id, fx));
+                        }
                         // 行的玻璃不画倒角：没有折射的边，亮边与高光都不出现，行与抽屉的背景融在一起（选中的只看亮条）
                         if let Some(g) = glass {
                             ui.draw(&COVER, 0, move |d, w| paint_glass_fill(w, g, d.bounds, ROW_RADIUS));
                         }
                         ui.node(&ROW_LINES, 1, |ui| {
-                            let title = c.shown_title();
                             if warn > 0.0 {
                                 let on = page.blue_ink && h.current == Some(id);
                                 let ink = ui.ink(mix(if on { t.accent } else { t.text }, t.danger, warn));
@@ -759,7 +919,7 @@ fn rows(h: &HistoryPanel, store: &Store, bars: Bars, glass: Option<GlassLook>, o
 }
 
 /// 整列合成的一块玻璃：各行是它的切片，跟着行入场、拖动
-fn list_glass(w: &mut Pane, g: GlassLook, b: Rect<Px>, scroll: &ScrollView, seats: &[Seat], n: usize) {
+fn list_glass(w: &mut Pane, g: GlassLook, b: Rect<Px>, scroll: &ScrollView, seats: &[Seat], n: usize, spacing: &RowSpacing) {
     let (off, content) = (scroll.pos(), scroll.content());
     let vh = f32::from(b.height);
     // 整列玻璃的投影伸出第一行上面 LIST_SHADOW：裁切框往上多留出投影露在外面的那一截，
@@ -769,7 +929,7 @@ fn list_glass(w: &mut Pane, g: GlassLook, b: Rect<Px>, scroll: &ScrollView, seat
     let (y0, y1) = (f32::from(b.top()), f32::from(b.bottom()));
     let fade = ((y0, y0 + off.clamp(0.0, EDGE_FADE)), (y1 - (content - vh - off).clamp(0.0, EDGE_FADE), y1));
     let top = y0 - off;
-    let list = Rect::new(Point::new(b.x + Px(LIST_PAD), Px(top)), Size::new(b.width - Px(LIST_PAD * 2.0), Px(n as f32 * ROW_H)));
+    let list = Rect::new(Point::new(b.x + Px(LIST_PAD), Px(top)), Size::new(b.width - Px(LIST_PAD * 2.0), Px(spacing.top(n))));
     let shape = GlassShape::new(list, ROW_RADIUS).legible(1.0);
     let rows: SmallVec<[(usize, f32, f32); 32]> = seats
         .iter()
@@ -780,10 +940,10 @@ fn list_glass(w: &mut Pane, g: GlassLook, b: Rect<Px>, scroll: &ScrollView, seat
         })
         .collect();
     let cut = |i: usize| {
-        let y = top + i as f32 * ROW_H;
+        let y = top + spacing.top(i);
         if i == 0 { y - LIST_SHADOW } else if i == n { y + LIST_SHADOW } else { y }
     };
-    let slices = smooth_slices(&rows, cut, |i| top + (i as f32 + 0.5) * ROW_H, ROW_H);
+    let slices = smooth_slices(&rows, cut, |i| top + (spacing.top(i) + spacing.top(i + 1)) * 0.5, ROW_H);
     let slices = fade_slices(slices.into_iter(), fade.0, fade.1);
     let area = Rect::new(Point::new(b.x, b.y - Px(lift)), Size::new(b.width, b.height + Px(lift)));
     w.with_clip(area, |w| paint_glass_slices(w, g, area, shape, Arc::new(move |_| slices.clone())));
@@ -814,9 +974,11 @@ fn cards(w: &World, ui: &mut Ui<World>) {
     let moving = h.step(store);
     let swipe = h.swipe.borrow();
     let now = silky_flat::ease::secs(silky_flat::now());
+    let exiting = h.exiting.borrow();
     // 换页途中逐帧写
     let flip = h.editing.map(|t| (now - t) as f32);
-    if moving || (swipe.cards().next().is_some() && h.scroll.moving()) || flip.is_some_and(|t| t < PAGE_OUT + PAGE_IN + 3.0 * PAGE_STEP) {
+    if moving || (swipe.cards().next().is_some() && (h.scroll.moving() || !exiting.is_empty()))
+        || flip.is_some_and(|t| t < PAGE_OUT + PAGE_IN + 3.0 * PAGE_STEP) {
         ui.again();
     }
     let glass = GlassLook::of(&store.settings.glass, Surface::Card);
@@ -844,8 +1006,9 @@ fn cards(w: &World, ui: &mut Ui<World>) {
                     Some(t) if t >= PAGE_OUT => edit_page(h, &c, t - PAGE_OUT, glass, lines, live, &kit, ui),
                     _ => {
                         let gone = flip.map_or(0.0, |t| smootherstep(t / PAGE_OUT));
-                        let sub = store.get(c.id).map(|conv| subtitle(store, conv, stamp)).unwrap_or_default();
-                        menu_page(&c, &sub, gone, glass, lines, live, ui);
+                        let sub = store.get(c.id).map(|conv| subtitle(store, conv, stamp));
+                        let sub = sub.as_deref().or_else(|| exiting.iter().find(|row| row.id == c.id).map(|row| row.sub.as_str()));
+                        menu_page(&c, sub.unwrap_or_default(), gone, glass, lines, live, ui);
                     }
                 }
             });
@@ -984,7 +1147,8 @@ static BAR: [Skin; 2] = [STRIP.fill(BRIGHT), STRIP.fill(BRIGHT).shadows(&[Shadow
 const ROWS: Skin = col();
 static ROW_STILL: Skin = block().fixed();
 static ROW_REVEAL: Skin = block().fixed().reveal();
-static ROW: Skin = row().h(ROW_H).pad_xy(12.0, 0.0).round(ROW_RADIUS).center().gap(12.0).pointer();
+static ROW_EXIT: Skin = row().h(ROW_H).pad_xy(12.0, 0.0).round(ROW_RADIUS).center().gap(12.0);
+static ROW: Skin = ROW_EXIT.pointer();
 static ROW_LINES: Skin = col().grow().min_w(0.0).gap(3.0);
 const ROW_TITLE_TYPE: Type = ty(13.5, TEXT).ellipsis();
 static ROW_TITLE: Type = ROW_TITLE_TYPE;

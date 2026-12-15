@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use silky_shader::{wgsl, Wgsl};
+use smallvec::SmallVec;
 
 use crate::scene::{BlurSource, BlurSprite};
 use crate::pane::fast_ceil;
@@ -22,8 +23,6 @@ static DRAW: Wgsl = wgsl!("src/renderer/blur_draw.wgsl");
 const SCRATCH_WIDTH: u32 = 2048;
 /// 暂存贴图按这么多行一档加高
 const SCRATCH_ROWS: u32 = 256;
-/// 留着几个读源贴图的绑定：一帧常用的是字形贴图集两页，加上一两张图片
-const MAX_SRC_GROUPS: usize = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -59,7 +58,7 @@ struct DrawParams {
 }
 
 /// 模糊的源贴图
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum Src {
     Mono,
     Color,
@@ -140,7 +139,7 @@ pub(crate) struct BlurRenderer {
     params: wgpu::Buffer,
     scratch: Option<Scratch>,
     /// 读各张源贴图的绑定（字形贴图集两页，加上用到的图片）
-    src_groups: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    src_groups: crate::FastMap<Src, (wgpu::TextureView, wgpu::BindGroup, bool)>,
     pass_instances: Option<wgpu::Buffer>,
     draw_instances: Option<wgpu::Buffer>,
     /// 这一帧有模糊精灵
@@ -150,6 +149,12 @@ pub(crate) struct BlurRenderer {
     order: Vec<usize>,
     pass: Vec<PassInstance>,
     draws: Vec<DrawInstance>,
+    /// 暂存贴图里现有的卷积结果：滑动、裁切和淡化变化时只重传合成实例。
+    uses_atlas: bool,
+    atlas_dirty: bool,
+    cached_draws: Vec<DrawInstance>,
+    cached_pass: Vec<PassInstance>,
+    cached_sources: SmallVec<[(Option<wgpu::TextureView>, Range<u32>); 4]>,
 }
 
 /// 暂存贴图（水平一遍写 A，竖直一遍写 B）与读它们的绑定：只增不减，稳定的动画每帧接着用
@@ -163,13 +168,13 @@ struct Scratch {
     draw_group: wgpu::BindGroup,
 }
 
-fn begin_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str) -> wgpu::RenderPass<'e> {
+fn begin_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, preserve: bool) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations { load: if preserve { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) }, store: wgpu::StoreOp::Store },
             depth_slice: None,
         })],
         ..Default::default()
@@ -331,15 +336,25 @@ impl BlurRenderer {
             pass_instances: None,
             draw_instances: None,
             ready: false,
-            src_groups: Vec::new(),
+            src_groups: Default::default(),
             plans: Vec::new(),
             order: Vec::new(),
             pass: Vec::new(),
             draws: Vec::new(),
+            uses_atlas: false,
+            atlas_dirty: false,
+            cached_draws: Vec::new(),
+            cached_pass: Vec::new(),
+            cached_sources: SmallVec::new(),
         }
     }
 
-    /// 把这一帧的精灵模糊进暂存贴图，写好它们的绘制实例。source 给出各源贴图（及其尺寸）
+    /// 字形源贴图写入了新像素，即使卷积的参数没有变也要重新计算。
+    pub(crate) fn atlas_written(&mut self) -> bool {
+        self.atlas_dirty |= self.uses_atlas;
+        self.uses_atlas
+    }
+
     /// 放掉暂存贴图与实例缓冲（见 Renderer::trim）
     pub(crate) fn trim(&mut self) {
         self.scratch = None;
@@ -351,18 +366,28 @@ impl BlurRenderer {
         self.order = Vec::new();
         self.pass = Vec::new();
         self.draws = Vec::new();
+        self.cached_draws = Vec::new();
+        self.uses_atlas = false;
+        self.atlas_dirty = false;
+        self.cached_pass = Vec::new();
+        self.cached_sources = SmallVec::new();
     }
 
+    /// 把这一帧的精灵模糊进暂存贴图，写好它们的绘制实例。source 给出各源贴图。
     pub(crate) fn prepare<'v>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         sprites: &[BlurSprite],
-        source: impl Fn(Src) -> Option<(&'v wgpu::TextureView, [u32; 2])>,
+        source: impl Fn(Src) -> Option<&'v wgpu::TextureView>,
     ) {
         self.ready = !sprites.is_empty();
         if !self.ready {
+            self.src_groups.clear();
+            self.cached_sources.clear();
+            self.cached_pass.clear();
+            self.uses_atlas = false;
             return;
         }
         let max_rows = device.limits().max_texture_dimension_2d;
@@ -379,7 +404,18 @@ impl BlurRenderer {
                 };
                 let (tw, th) = (tile[2], tile[3]);
                 let (sw, sh) = (s.sprite_bounds.width, s.sprite_bounds.height);
-                if tw < 1.0 || th < 1.0 || sw <= 0.0 || sh <= 0.0 {
+                let mono = matches!(src, Src::Mono);
+                if tw < 1.0
+                    || th < 1.0
+                    || sw <= 0.0
+                    || sh <= 0.0
+                    || s.gain <= 0.0
+                    || s.bounds.width <= 0.0
+                    || s.bounds.height <= 0.0
+                    || s.clip[2] <= s.clip[0]
+                    || s.clip[3] <= s.clip[1]
+                    || (!mono && s.color[3] <= 0.0)
+                {
                     return None;
                 }
                 // 每个源纹素对应几个设备像素（字形是 1；图片可能缩放）
@@ -452,7 +488,7 @@ impl BlurRenderer {
         });
         let mut pass = std::mem::take(&mut self.pass);
         pass.clear();
-        let mut groups: Vec<(Src, Range<u32>)> = Vec::new();
+        let mut groups: SmallVec<[(Src, Range<u32>); 4]> = SmallVec::new();
         for &i in &order {
             let p = plans[i].as_ref().expect("filtered");
             let at = pass.len() as u32;
@@ -461,10 +497,14 @@ impl BlurRenderer {
                 _ => groups.push((p.src, at..at + 1)),
             }
             let poly = !matches!(p.src, Src::Mono);
+            let mode = match &sprites[i].source {
+                BlurSource::Image(img) if img.is_mipmapped() => 2.0,
+                _ => poly as u32 as f32,
+            };
             pass.push(PassInstance {
                 dst: [p.a_at[0] as f32, p.a_at[1] as f32, p.a_size[0] as f32, p.a_size[1] as f32],
                 src: p.tile,
-                blur: [p.sigma[0], p.pad[0], p.step[0], poly as u32 as f32],
+                blur: [p.sigma[0], p.pad[0], p.step[0], mode],
                 ink: if poly { [0.0; 4] } else { ink_for(sprites[i].color) },
                 target_size: a_dims,
             });
@@ -514,40 +554,67 @@ impl BlurRenderer {
 
         let pass_bytes: &[u8] = bytemuck::cast_slice(&pass);
         let draw_bytes: &[u8] = bytemuck::cast_slice(&draws);
-        if !pass_bytes.is_empty() {
-            instance_buffer(device, &mut self.pass_instances, pass_bytes, "blur_pass_instances");
-            queue.write_buffer(self.pass_instances.as_ref().expect("created"), 0, pass_bytes);
+        if draw_bytes != bytemuck::cast_slice::<_, u8>(&self.cached_draws) {
+            instance_buffer(device, &mut self.draw_instances, draw_bytes, "blur_draw_instances");
+            queue.write_buffer(self.draw_instances.as_ref().expect("created"), 0, draw_bytes);
+            std::mem::swap(&mut draws, &mut self.cached_draws);
         }
-        instance_buffer(device, &mut self.draw_instances, draw_bytes, "blur_draw_instances");
-        queue.write_buffer(self.draw_instances.as_ref().expect("created"), 0, draw_bytes);
+        if pass.is_empty() {
+            self.src_groups.clear();
+            self.cached_pass.clear();
+            self.cached_sources.clear();
+        }
+        self.uses_atlas = groups.iter().any(|(src, _)| !matches!(src, Src::Image(_)));
 
-        if let Some(instances) = self.pass_instances.as_ref().filter(|_| !pass.is_empty()) {
+        let cached = pass_bytes == bytemuck::cast_slice::<_, u8>(&self.cached_pass)
+            && self.cached_sources.len() == groups.len()
+            && self.cached_sources.iter().zip(&groups).all(|((view, cached_range), (src, range))| {
+                cached_range == range && view.as_ref() == source(*src)
+            });
+        let dirty = std::mem::take(&mut self.atlas_dirty);
+        if !pass.is_empty() && (!cached || dirty) {
+            // 两趟都按源排序，图集在图片前面。只有图集写入时保留 B 中图片的结果。
+            let glyphs = groups.iter().take_while(|(src, _)| !matches!(src, Src::Image(_))).map(|(_, r)| r.end).last().unwrap_or(0);
+            let partial = cached && dirty && glyphs < v_start;
+            let v_end = if partial { v_start + glyphs } else { v_end };
+            instance_buffer(device, &mut self.pass_instances, pass_bytes, "blur_pass_instances");
+            let instances = self.pass_instances.as_ref().expect("created");
+            if !cached { queue.write_buffer(instances, 0, pass_bytes); }
             let stride = std::mem::size_of::<PassInstance>() as u64;
             let slice = |range: Range<u32>| instances.slice(u64::from(range.start) * stride..u64::from(range.end) * stride);
             {
-                let mut rpass = begin_pass(encoder, &scratch.a, "blur_h");
+                let mut rpass = begin_pass(encoder, &scratch.a, "blur_h", false);
                 rpass.set_pipeline(&self.h_pipeline);
                 for (src, range) in &groups {
-                    // 源贴图已经没了（过时的绘制）：跳过
-                    let Some((view, _)) = source(*src) else { continue };
-                    if !self.src_groups.iter().any(|(v, _)| v == view) {
-                        if self.src_groups.len() >= MAX_SRC_GROUPS {
-                            self.src_groups.remove(0);
-                        }
-                        self.src_groups.push((view.clone(), Self::src_group(device, &self.src_layout, view)));
+                    if partial && range.start >= glyphs { break; }
+                    let Some(view) = source(*src) else { continue };
+                    let entry = self.src_groups.entry(*src).or_insert_with(|| {
+                        (view.clone(), Self::src_group(device, &self.src_layout, view), false)
+                    });
+                    if entry.0 != *view {
+                        *entry = (view.clone(), Self::src_group(device, &self.src_layout, view), false);
                     }
-                    let group = self.src_groups.iter().find(|(v, _)| v == view).map(|(_, g)| g);
-                    rpass.set_bind_group(0, group, &[]);
+                    entry.2 = !partial;
+                    rpass.set_bind_group(0, &entry.1, &[]);
                     rpass.set_vertex_buffer(0, slice(range.clone()));
                     rpass.draw(0..4, 0..range.len() as u32);
                 }
             }
             {
-                let mut rpass = begin_pass(encoder, &scratch.b, "blur_v");
+                let mut rpass = begin_pass(encoder, &scratch.b, "blur_v", partial);
                 rpass.set_pipeline(&self.v_pipeline);
                 rpass.set_bind_group(0, &scratch.a_group, &[]);
                 rpass.set_vertex_buffer(0, slice(v_start..v_end));
                 rpass.draw(0..4, 0..v_end - v_start);
+            }
+            // 局部重画时图片批次仍在复用，只在完整重建时淘汰。
+            if !partial {
+                self.src_groups.retain(|_, entry| std::mem::take(&mut entry.2));
+            }
+            if !cached {
+                std::mem::swap(&mut self.cached_pass, &mut pass);
+                self.cached_sources.clear();
+                self.cached_sources.extend(groups.into_iter().map(|(src, range)| (source(src).cloned(), range)));
             }
         }
         self.plans = plans;
@@ -576,5 +643,108 @@ impl BlurRenderer {
         pass.set_bind_group(1, &scratch.draw_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(u64::from(range.start) * stride..u64::from(range.end) * stride));
         pass.draw(0..4, 0..range.len() as u32);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::*;
+    use crate::atlas::{GlyphAtlas, Upload};
+    use crate::geometry::{Point, Rect, Size};
+    use crate::renderer::{DrawOutcome, Renderer};
+    use crate::scene::Scene;
+    use crate::sway::NodeGpu;
+
+    #[test]
+    fn moving_and_fading_sprites_reuse_blur_until_the_atlas_changes() {
+        let _gpu = crate::check::gpu();
+        let size = [64, 48];
+        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL);
+        let mut renderer = match Renderer::new(&mut None, None, size, backends, false) {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                eprintln!("skip blur readback: {e:#}");
+                return;
+            }
+        };
+        let mut atlas = GlyphAtlas::new();
+        let upload = |value| Upload { x: 0, y: 0, w: 8, h: 8, data: vec![value; 64] };
+        atlas.mono.pending.push(upload(255));
+        let mut scene = Scene::default();
+        scene.push_blurred(BlurSprite {
+            sprite_bounds: Rect::new(Point::new(16.0, 16.0), Size::new(8.0, 8.0)),
+            bounds: Rect::new(Point::new(8.0, 8.0), Size::new(24.0, 24.0)),
+            clip: [0.0, 0.0, 64.0, 48.0],
+            color: [1.0; 4],
+            sigma: [2.0; 2],
+            gain: 1.0,
+            fade: [1.0; 2],
+            edge: [0.0; 4],
+            node: 0,
+            source: BlurSource::Atlas { color: false, tile: [0, 0, 8, 8] },
+        });
+        let draw = |renderer: &mut Renderer, scene: &mut Scene, atlas: &mut GlyphAtlas| {
+            renderer.forget_painted();
+            assert!(matches!(
+                renderer.draw(scene, &[NodeGpu::ROOT], std::time::Instant::now(), atlas, crate::Srgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, false, false, || {}),
+                DrawOutcome::Presented
+            ));
+            renderer.read_offscreen().unwrap().2
+        };
+
+        let first = draw(&mut renderer, &mut scene, &mut atlas);
+        let cached = renderer.blur.cached_pass.as_ptr();
+        let sprite = &mut scene.blurred[0];
+        sprite.bounds.x += 12.0;
+        sprite.sprite_bounds.x += 12.0;
+        sprite.color[3] = 0.5;
+        let moved = draw(&mut renderer, &mut scene, &mut atlas);
+        assert_eq!(renderer.blur.cached_pass.as_ptr(), cached);
+        assert_ne!(moved, first);
+        renderer.blur.atlas_written();
+        assert_eq!(moved, draw(&mut renderer, &mut scene, &mut atlas));
+
+        scene.blurred[0].sigma = [3.0; 2];
+        let wider = draw(&mut renderer, &mut scene, &mut atlas);
+        assert_ne!(moved, wider);
+
+        atlas.mono.pending.push(upload(0));
+        assert_ne!(wider, draw(&mut renderer, &mut scene, &mut atlas));
+
+        // 同一张半透明白图，非预乘和预乘的结果必须一致。
+        let bitmap = |v| crate::Bitmap::new(::image::RgbaImage::from_pixel(8, 8, ::image::Rgba([v, v, v, 128])));
+        scene.blurred[0].source = BlurSource::Image(std::sync::Arc::new(bitmap(255)));
+        let straight = draw(&mut renderer, &mut scene, &mut atlas);
+        assert!(straight.iter().any(|&v| v != 0));
+        scene.blurred[0].source = BlurSource::Image(std::sync::Arc::new(bitmap(128).mipmapped()));
+        let premultiplied = draw(&mut renderer, &mut scene, &mut atlas);
+        assert!(straight.iter().zip(&premultiplied).all(|(a, b)| a.abs_diff(*b) <= 1));
+        let cached = renderer.blur.cached_pass.as_ptr();
+        atlas.mono.pending.push(upload(255));
+        assert_eq!(premultiplied, draw(&mut renderer, &mut scene, &mut atlas));
+        assert_eq!(renderer.blur.cached_pass.as_ptr(), cached);
+
+        let mut glyph = scene.blurred[0].clone();
+        glyph.source = BlurSource::Atlas { color: false, tile: [0, 0, 8, 8] };
+        glyph.bounds.x -= 20.;
+        glyph.sprite_bounds.x -= 20.;
+        scene.push_blurred(glyph);
+        let mixed = draw(&mut renderer, &mut scene, &mut atlas);
+        atlas.mono.pending.push(upload(0));
+        let partial = draw(&mut renderer, &mut scene, &mut atlas);
+        assert_ne!(mixed, partial);
+        renderer.blur.cached_pass.clear();
+        assert_eq!(partial, draw(&mut renderer, &mut scene, &mut atlas));
+        assert_eq!(renderer.blur.src_groups.len(), 2);
+        let BlurSource::Image(image) = &scene.blurred[0].source else { unreachable!() };
+        let id = image.id;
+        crate::image::release(image);
+        renderer.trim();
+        assert!(renderer.images.contains_key(&id), "重放还会用到当前画面的图片");
+        draw(&mut renderer, &mut scene, &mut atlas);
+        scene.clear();
+        draw(&mut renderer, &mut scene, &mut atlas);
+        assert!(renderer.blur.cached_sources.is_empty() && renderer.blur.src_groups.is_empty());
+        assert!(!renderer.images.contains_key(&id));
     }
 }

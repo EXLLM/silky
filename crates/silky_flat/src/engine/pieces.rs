@@ -13,6 +13,7 @@ use crate::motion::*;
 use crate::style::*;
 use crate::text::{Shaped, TextEngine};
 use crate::mix;
+use crate::ui::STRIP_SOFT_ENTRY;
 
 use super::*;
 
@@ -34,7 +35,7 @@ impl<A: 'static> Engine<A> {
             if clip == 0 {
                 continue;
             }
-            let c = l.clips[clip].rect;
+            let c = l.resolved_clip(clip).rect;
             let gone = c[2] <= c[0] || c[3] <= c[1] || item && {
                 let [x, y, w, h] = self.placed(i, &l);
                 let m = SPILL * s;
@@ -47,19 +48,21 @@ impl<A: 'static> Engine<A> {
         out
     }
 
-    pub(crate) fn pieces(&self) -> Vec<Piece> {
+    pub(crate) fn pieces(&self) -> SmallVec<[Piece; 8]> {
         let total = self.layer.borrow().insts.len() as u32;
         let unseen = self.unseen();
-        let hidden = |i: u32| unseen.iter().any(|u| i >= u.rows[0] && i < u.rows[1]);
+        let hidden = |i: u32| unseen.get(unseen.partition_point(|u| u.rows[1] <= i)).is_some_and(|u| i >= u.rows[0]);
         let mut cuts: SmallVec<[u32; 64]> = self.special.iter().copied().filter(|&i| self.cuts(i as usize)).chain(self.blurred.iter().copied()).chain(self.proses.iter().copied().filter(|&i| self.wording(i as usize))).collect();
         // 内嵌的平表看不见也照画：焦点、按键还要找得到它
         cuts.retain(|i| self.cur.rows[*i as usize].is(flag::EMBEDDED) || !hidden(*i));
         cuts.sort_unstable();
-        let mut out = Vec::with_capacity(cuts.len() * 2 + unseen.len() + 1);
+        let mut out = SmallVec::new();
         // 一段图元，去掉看不见的
-        let insts = |out: &mut Vec<Piece>, mut a: u32, b: u32| {
-            for &Unseen { insts: (x, y), .. } in &unseen {
-                if y <= a || x >= b || x == y {
+        let insts = |out: &mut SmallVec<[Piece; 8]>, mut a: u32, b: u32| {
+            let first = unseen.partition_point(|u| u.insts.1 <= a);
+            for &Unseen { insts: (x, y), .. } in &unseen[first..] {
+                if x >= b { break; }
+                if y <= a || x == y {
                     continue;
                 }
                 if x > a {
@@ -117,7 +120,13 @@ impl<A: 'static> Engine<A> {
         let n = &l.nodes[self.slot[i] as usize];
         let s = self.scale;
         // 停稳的亮条就是那个按钮的框
-        let on = if self.cur.rows[i].is(flag::BAR) { self.resting_on(i) } else { Some(i) };
+        let r = &self.cur.rows[i];
+        let on = if r.is(flag::BAR) {
+            let revealing = r.extra & STRIP_SOFT_ENTRY != 0 && self.bars.get(&self.slot[i]).is_some_and(|b| b.presence(self.now, true) < 1.0);
+            self.resting_on(i).filter(|_| !revealing)
+        } else {
+            Some(i)
+        };
         let b = match on {
             // 从逻辑像素算起，不经设备像素换算来回：自定义绘制拿到的框不带换算的零头
             Some(k) => {
@@ -132,7 +141,7 @@ impl<A: 'static> Engine<A> {
             }
         };
         // 只是占着、此刻什么都没裁的不算
-        let clip = (n.clip > 0.0).then(|| l.clips[n.clip as usize]).filter(|FlatClip { rect: c, .. }| c[0] > -FAR || c[2] < FAR || c[1] > -FAR || c[3] < FAR).map(|FlatClip { rect: c, edge }| Cut {
+        let clip = (n.clip > 0.0).then(|| l.resolved_clip(n.clip as usize)).filter(|FlatClip { rect: c, .. }| c[0] > -FAR || c[2] < FAR || c[1] > -FAR || c[3] < FAR).map(|FlatClip { rect: c, edge }| Cut {
             bounds: Rect::spanning(Point::new(Px(c[0] / s), Px(c[1] / s)), Point::new(Px(c[2] / s), Px(c[3] / s))),
             edge: edge.map(|v| Px(v / s)),
         });
@@ -195,7 +204,7 @@ impl<A: 'static> Engine<A> {
         let (radius, alpha) = match self.bars.get(&self.slot[i]).filter(|_| r.is(flag::BAR)) {
             Some(b) => {
                 let radius = b.rect[4].value(self.now, BAR_OMEGA, EPS_PX).max(0.0) / self.scale;
-                (radius.min(bounds.width.0.min(bounds.height.0) * 0.5), b.vis.value(self.now, BAR_VIS, EPS_VIS).clamp(0.0, 1.0))
+                (radius.min(bounds.width.0.min(bounds.height.0) * 0.5), b.presence(self.now, r.extra & STRIP_SOFT_ENTRY != 0))
             }
             None => (r.style().paint.radius, 1.0),
         };
@@ -230,20 +239,27 @@ impl<A: 'static> Engine<A> {
 
     /// 隔了一阵没显示、又要显示了：下一次写直接到位，没有入场；亮条落回选中的
     pub fn restart(&mut self) {
+        self.cur.pose_epoch = 0;
         self.first = true;
         for g in std::mem::take(&mut self.ghosts) {
             self.bury(g);
         }
-        self.live.clear();
-        for at in 0..self.s.len() {
+        for at in self.live.drain(..) {
+            self.s.queued[at as usize] = false;
+        }
+        for i in 0..self.slot.len() {
+            let at = self.slot[i] as usize;
+            let live = self.s.live[at].take();
+            // 伸缩的高度变化由 set_heights 处理。换字被打断时，按新字的自然尺寸重新量这一行。
+            if live.as_ref().and_then(|l| l.swap.as_ref()).is_some_and(|s| s.resize.is_some()) {
+                self.dirty_up(i);
+            }
             // 滚进视口的入场另有打开、收起（见 entrance），不从头来
-            let entry = self.s.live[at].as_ref().and_then(|l| l.entry);
+            let entry = live.and_then(|l| l.entry);
             self.s.live[at] = entry.map(|e| Box::new(Live { entry: Some(e), ..Live::default() }));
             if entry.is_some_and(|e| !e.done(self.now)) {
-                self.live.push(at as u32);
+                self.queue_live(at as u32);
             }
-            self.s.height[at] = f32::NAN;
-            self.s.forget_layout(at);
             self.s.stale[at] = true;
         }
         (self.any_l, self.any_p, self.relist, self.all_due) = (true, true, true, true);

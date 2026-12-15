@@ -2,12 +2,13 @@
 //! 要缩小显示的大图（背景图、立绘）标成 [`Bitmap::mipmapped`]：像素改为预乘，渲染器在显卡上做 mipmap，画的时候按缩放取样
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use crate::geometry::*;
 
 pub struct Bitmap {
     pub id: u64,
+    pub(crate) released: Arc<AtomicBool>,
     pixels: ::image::RgbaImage,
     /// 每个像素都完全不透明：铺满窗口时，它底下的东西都不用画（见 Scene::occluder）
     opaque: bool,
@@ -19,12 +20,12 @@ impl Bitmap {
     /// 像素是 RGBA、非预乘
     pub fn new(pixels: ::image::RgbaImage) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), pixels, opaque: false, mipmapped: false }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), pixels, released: Arc::default(), opaque: false, mipmapped: false }
     }
 
     /// 像素是 RGBA、**预乘** alpha 的大图，显示时往往要缩小：渲染器上传时在显卡上做一整串 mipmap，
     /// 画的时候按这一刻的缩放挑一级、再按剩下的倍数做三角形滤波（见 shaders.wgsl 的 sample_scaled），
-    /// 不必为每种显示尺寸在 CPU 上缩一份。预乘是为了缩小时透明的邻居不把边缘染黑。不用于模糊精灵（draw_image_blurred）
+    /// 不必为每种显示尺寸在 CPU 上缩一份。预乘是为了缩小时透明的邻居不把边缘染黑。模糊精灵读取第 0 级预乘像素
     pub fn mipmapped(self) -> Self {
         Self { mipmapped: true, ..self }
     }
@@ -57,15 +58,9 @@ impl std::fmt::Debug for Bitmap {
     }
 }
 
-static RELEASED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// 不再使用这张图：渲染器在下一帧放掉它的贴图
+/// 各窗口独立检查标志，不持有解码像素，也不依赖哪个窗口先画。
 pub(crate) fn release(image: &Bitmap) {
-    RELEASED.lock().unwrap_or_else(PoisonError::into_inner).push(image.id);
-}
-
-pub(crate) fn take_released() -> Vec<u64> {
-    std::mem::take(&mut *RELEASED.lock().unwrap_or_else(PoisonError::into_inner))
+    image.released.store(true, Ordering::Relaxed);
 }
 
 /// 一张 iw×ih 的图按 cover 铺满 w×h（多出的部分居中裁掉）时用到的那一块：归一化的左、上、右、下。

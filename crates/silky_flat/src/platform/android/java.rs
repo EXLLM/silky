@@ -228,13 +228,12 @@ impl JavaBridge {
             self.rasterize_emoji,
             &[jobject_value(path), jint_value(glyph_id as i32), jfloat_value(size_px)],
         );
-        let mut values = env.int_array(array)?;
+        let values = env.int_array(array)?;
         if values.len() < 4 {
             return None;
         }
-        let pixels = values.split_off(4);
-        let (w, h) = (values[2], values[3]);
-        (pixels.len() == (w.max(0) as usize) * (h.max(0) as usize)).then_some((values[0], values[1], w, h, pixels))
+        let (left, top, w, h) = (values[0], values[1], values[2], values[3]);
+        (values.len() - 4 == (w.max(0) as usize) * (h.max(0) as usize)).then_some((left, top, w, h, values))
     }
 
     /// Opens the system document picker (`ACTION_OPEN_DOCUMENT`). The result

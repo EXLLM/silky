@@ -127,6 +127,9 @@ fn vs_blurred(@builtin(vertex_index) vertex_id: u32, inst: BlurredInst) -> Blurr
     out.kind = inst.kind;
     out.edge = merge_edges(node.edge, shift_edge(inst.edge, d.y));
     out.upscale = select(0.0, 1.0, inst.map.x < 0.99 || inst.map.z < 0.99);
+    if (out.clip.x >= out.clip.z || out.clip.y >= out.clip.w || out.color.a * out.params.y <= 0.0 || out.params.x <= 0.0) {
+        out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     return out;
 }
 
@@ -157,22 +160,12 @@ fn tap_bicubic(p: vec2<f32>, region: vec4<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_blurred(input: BlurredVarying) -> @location(0) vec4<f32> {
-    var sample: vec4<f32>;
-    if (input.upscale > 0.5) {
-        sample = tap_bicubic(input.texel, input.region);
-    } else {
-        sample = tap(input.texel, input.region);
-    }
-
     let p = input.position.xy;
     // 裁切区按覆盖率抗锯齿（同 shaders.wgsl 的 clip_coverage）
     let lo = saturate(p - input.clip.xy + vec2<f32>(0.5));
     let hi = saturate(input.clip.zw - p + vec2<f32>(0.5));
     let cc = lo * hi;
     var fade = cc.x * cc.y;
-    if (fade <= 0.0) {
-        return vec4<f32>(0.0);
-    }
     if (input.params.w > input.params.z) {
         let x = saturate((p.x - input.params.z) / (input.params.w - input.params.z));
         fade *= x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
@@ -182,6 +175,15 @@ fn fs_blurred(input: BlurredVarying) -> @location(0) vec4<f32> {
     }
     if (input.edge.w > input.edge.z) {
         fade *= 1.0 - smoothstep(input.edge.z, input.edge.w, p.y);
+    }
+    if (fade <= 0.0) {
+        discard;
+    }
+    var sample: vec4<f32>;
+    if (input.upscale > 0.5) {
+        sample = tap_bicubic(input.texel, input.region);
+    } else {
+        sample = tap(input.texel, input.region);
     }
     let gain = input.params.x;
     let k = input.params.y * fade;

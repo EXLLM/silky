@@ -62,6 +62,8 @@ pub struct Rest {
     pub link: bool,
     /// 抽屉：亮起时从那一行的顶上往下抽出来（高从 0 长到整行），离开时底边不动、往下滑出去，不淡入淡出
     pub drawer: bool,
+    /// 短距离滑入、舒展并淡入，退场反过来。与 drawer 同用时保留抽屉的展开方向，透明度随展开程度变化。
+    pub soft_entry: bool,
 }
 
 impl From<Option<usize>> for Rest {
@@ -94,6 +96,8 @@ pub(crate) const STRIP_HITS: u64 = 1 << 62;
 pub(crate) const STRIP_LINK: u64 = 1 << 61;
 /// 见 Rest::drawer
 pub(crate) const STRIP_DRAWER: u64 = 1 << 60;
+/// 见 Rest::soft_entry
+pub(crate) const STRIP_SOFT_ENTRY: u64 = 1 << 59;
 
 /// Row::extra：换字的头一次出现也升起来；图标的角度由应用逐帧定
 pub(crate) const SWAP_IN: u64 = 1 << 32;
@@ -498,7 +502,7 @@ impl<A: 'static> Ui<'_, A> {
     fn act<F: Copy + 'static>(&mut self, on: On, f: F, call: Thunk<A>) {
         let row = self.stack.last().map_or(0, |s| s.0);
         let at = self.f.keep(f);
-        self.f.acts.push(Act { row, on, captures: size_of::<F>() != 0, at, call });
+        self.f.acts.push(Act { row, on, len: size_of::<F>().div_ceil(16) as u32, at, call });
         self.top().flags |= flag::HIT;
     }
     /// 触屏上手指一碰就算按下，按住不放也不当成长按（右键）：要自己跟踪的长按
@@ -647,7 +651,7 @@ impl<A: 'static> Ui<'_, A> {
     fn strip(&mut self, flags: u32, rest: Rest) {
         let r = self.top();
         r.flags |= flags;
-        let marks = [(rest.on_click, STRIP_ON_CLICK), (rest.fades, STRIP_FADES), (rest.still, STRIP_STILL), (rest.home, STRIP_HOME), (rest.driven, STRIP_DRIVEN), (rest.slides, STRIP_SLIDES), (rest.bounce, STRIP_BOUNCE), (rest.hits, STRIP_HITS), (rest.link, STRIP_LINK), (rest.drawer, STRIP_DRAWER)];
+        let marks = [(rest.on_click, STRIP_ON_CLICK), (rest.fades, STRIP_FADES), (rest.still, STRIP_STILL), (rest.home, STRIP_HOME), (rest.driven, STRIP_DRIVEN), (rest.slides, STRIP_SLIDES), (rest.bounce, STRIP_BOUNCE), (rest.hits, STRIP_HITS), (rest.link, STRIP_LINK), (rest.drawer, STRIP_DRAWER), (rest.soft_entry, STRIP_SOFT_ENTRY)];
         let base = rest.at.map_or(0, |c| c as u64 + 1) | u64::from(rest.kicks & 3) << STRIP_KICKS;
         r.extra = marks.iter().fold(base, |v, (on, bit)| if *on { v | bit } else { v });
         if rest.alt {

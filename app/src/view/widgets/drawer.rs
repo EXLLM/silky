@@ -2,7 +2,7 @@
 //!
 //! 对应的 CSS（--ease 取 cubic-bezier(0.22, 1, 0.36, 1)）：
 //! ```css
-//! .drawer        { transform: translateX(100%); transition: transform .7s var(--ease); }
+//! .drawer        { transform: translateX(100%); transition: transform .7s cubic-bezier(.32,.65,.3,1); }
 //! .open .drawer  { transform: translateX(0); }
 //! .drawer .item  { opacity: 0; transform: translateX(50px);
 //!                  transition: opacity .6s var(--ease), transform .6s var(--ease); }
@@ -29,6 +29,8 @@ use silky_flat::rise::easing::Bezier;
 
 /// --ease：前段迅速、尾段极长的减速，抽屉“滑入后缓缓贴合”
 pub(crate) const DRAWER_EASE: Bezier = Bezier { x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 };
+/// 面板的行程比条目长，降低起步斜率，避免头几帧跨得太远。
+const PANEL_EASE: Bezier = Bezier { x1: 0.32, y1: 0.65, x2: 0.30, y2: 1.0 };
 pub(crate) const PANEL_DUR: f32 = 0.7;
 pub(crate) const ITEM_DUR: f32 = 0.6;
 pub(crate) const ITEM_DELAY0: f32 = 0.15;
@@ -46,7 +48,7 @@ pub(crate) struct Drawer {
 
 impl Drawer {
     pub(crate) const fn new() -> Self {
-        Self { open: false, panel: Tween::rest(0.0, DRAWER_EASE), items: [Tween::rest(0.0, DRAWER_EASE); ITEM_SLOTS] }
+        Self { open: false, panel: Tween::rest(0.0, PANEL_EASE), items: [Tween::rest(0.0, DRAWER_EASE); ITEM_SLOTS] }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -184,6 +186,7 @@ mod tests {
         assert_eq!(d.item(0, 0.15), 0.0, "第一个条目延迟 0.15s 才开始");
         assert!(d.item(0, 0.3) > 0.0);
         assert_eq!(d.item(3, 0.3), 0.0, "第四个条目延迟 0.36s");
+        assert!((0.12..0.2).contains(&d.progress(0.05)), "首 50ms 平稳起步");
         assert!(d.progress(0.35) > 0.8, "面板曲线前段迅速");
         assert_eq!(d.progress(PANEL_DUR as f64), 1.0);
         assert!(!d.animating(10.0));

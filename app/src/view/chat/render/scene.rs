@@ -116,12 +116,6 @@ pub(super) fn view(w: &World, id: u64, ui: &mut Pen) {
     ui.node(&AREA, 0, |ui| {
         ui.veil(TOP_FADE, s.bottom_fade);
         ui.scroller(&LIST_VIEW, 0, c.seat.clone(), |ui| {
-            let cid = c.id;
-            ui.on_scroll(move |w, _| {
-                if let Some(c) = w.chat_by_id_mut(cid) {
-                    c.take_wheels();
-                }
-            });
             ui.node(&LIST, 0, |ui| {
                 ui.shift(s.slide, 0.0);
                 for (k, (seg, seat)) in s.segs.iter().enumerate() {

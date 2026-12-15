@@ -44,6 +44,7 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
             order: Vec::new(),
             scope: 0,
             settings_path: None,
+            settings_staged: Cell::new(false),
             conv_dir: None,
             filter: String::new(),
             rank: HashMap::new(),
@@ -73,6 +74,7 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
             scope: 0,
             rank: HashMap::new(),
             settings_path: None,
+            settings_staged: Cell::new(false),
             conv_dir: None,
             filter: String::new(),
             disk: Disk { tx: None },
@@ -140,6 +142,7 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
             order: Vec::new(),
             scope: 0,
             settings_path: None,
+            settings_staged: Cell::new(false),
             conv_dir: None,
             filter: String::new(),
             rank: HashMap::new(),
@@ -325,6 +328,7 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
             scope: 0,
             rank: HashMap::new(),
             settings_path: Some(path.clone()),
+            settings_staged: Cell::new(false),
             conv_dir: None,
             filter: String::new(),
             disk: Disk::spawn(),
@@ -485,6 +489,7 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
             scope: 0,
             rank: HashMap::new(),
             settings_path: None,
+            settings_staged: Cell::new(false),
             conv_dir: Some(dir.clone()),
             filter: String::new(),
             disk: Disk::spawn(),
@@ -509,6 +514,31 @@ fn msg(role: StoredRole, text: &str) -> StoredMsg {
     }
 
     #[test]
+fn settings_drag_batches_changes_and_flushes_on_background() {
+    let mut store = Store::blank(Vec::new());
+    let (tx, rx) = mpsc::channel();
+    store.disk = Disk { tx: Some(tx) };
+    store.settings_path = Some("settings.json".into());
+
+    assert!(store.stage_section(|st| &mut st.page, |p| p.fps_cap = 90));
+    assert!(!store.stage_section(|st| &mut st.page, |p| p.fps_cap = 110));
+    assert_eq!(store.settings.page.fps_cap, 110);
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    store.save_staged_settings();
+    let DiskJob::Settings(_, saved) = rx.try_recv().unwrap() else { panic!("应当排队保存") };
+    assert_eq!(saved.page.fps_cap, 110);
+    store.save_staged_settings();
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    assert!(store.stage_section(|st| &mut st.page, |p| p.fps_cap = 120));
+    store.write_now();
+    let DiskJob::Settings(_, saved) = rx.try_recv().unwrap() else { panic!("切后台应先排队保存") };
+    assert_eq!(saved.page.fps_cap, 120);
+    assert!(matches!(rx.try_recv(), Ok(DiskJob::Flush(_))));
+}
+
+#[test]
     fn conversation_id_follows_file_name() {
         assert_eq!(file_id(Path::new("/x/42.json")), Some(42));
         assert_eq!(file_id(Path::new("/x/copy of 42.json")), None);

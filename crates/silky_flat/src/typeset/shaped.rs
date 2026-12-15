@@ -117,7 +117,7 @@ pub(super) struct Wrapped {
     pub(super) visual: Option<Arc<VisualLines>>,
 }
 
-/// 留最近两个宽度（测量、落定时的宽度常常不同）
+/// 内联两个宽度，最多留最近四个宽度（测量、落定时的宽度常常不同）
 #[derive(Debug, Default)]
 pub(super) struct WrapMemo(pub(super) Mutex<SmallVec<[Wrapped; 2]>>);
 

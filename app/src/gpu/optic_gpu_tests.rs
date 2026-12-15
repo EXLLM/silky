@@ -361,7 +361,7 @@ fn stokes_matches_jones_vectors() {
     }
     let read = {
         use wgpu::util::DeviceExt;
-        let module = join(&[&COMMON, &TEST]).module(&g.device, "optic_pol_test");
+        let module = join(&[&COMMON, &super::super::GLASS_FIELD, &TEST]).module(&g.device, "optic_pol_test");
         let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
             layout: None,
@@ -904,3 +904,144 @@ fn bench_bake_gpu_time() {
 
 #[path = "polar_gpu_tests.rs"]
 mod polar;
+
+#[test]
+fn fused_field_matches_height_and_distance_derivatives() {
+    use wgpu::util::DeviceExt;
+    let Some(g) = gpu() else { return };
+    static TEST: Wgsl = wgsl!("src/gpu/optic_field_test.wgsl");
+    let module = join(&[&COMMON, &super::super::GLASS_FIELD, &TEST]).module(&g.device, "optic_field_test");
+    let pipelines = [FieldMode::Small, FieldMode::Many].map(|mode| g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("probe_field"),
+        compilation_options: mode.options(),
+        cache: None,
+    }));
+    let mut u = uniform(128, 96, 36.0, 18.0, 15.0);
+    u.look[1] = 20.0;
+    for i in 0..8 {
+        let angle = i as f32 * 2.4;
+        u.rects[i] = [73.0 + 9.0 * angle.cos(), 50.0 + 9.0 * angle.sin(), 13.0, 13.0];
+        u.shapes[i] = [13.0, 0.5 + 0.1 * i as f32, 0.0, 0.0];
+        u.depth[i / 4][i % 4] = 0.2 + 0.07 * i as f32;
+    }
+    let probe = |u: &OpticUniform| {
+        let pipeline = &pipelines[usize::from(FieldMode::for_count(u.count as usize) == FieldMode::Many)];
+        let input = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let size = 5 * 12 * 4;
+        let buffer = |usage| g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let staging = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: input.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+            ],
+        });
+        let mut encoder = g.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(5, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, size);
+        g.queue.submit([encoder.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = staging.slice(..).get_mapped_range().unwrap();
+        bytemuck::cast_slice::<u8, [f32; 12]>(&data).to_vec()
+    };
+    for n in 1..=8 {
+        u.count = n as f32;
+        let values = probe(&u);
+        let c = values[0];
+        assert!(c[0] < 0.0 && (c[0] - c[11]).abs() < 1e-5);
+        for axis in 0..2 {
+            let diff = |j: usize| (values[1 + 2 * axis][j] - values[2 + 2 * axis][j]) * 16.0;
+            for (j, expected) in [(0, c[1 + axis]), (1, c[4 + 2 * axis]), (2, c[5 + 2 * axis]), (3, -c[8 + axis] / c[10])] {
+                assert!((diff(j) - expected).abs() < 0.001, "n={n} axis={axis} j={j} {} vs {expected}", diff(j));
+            }
+        }
+        let check = |other: &OpticUniform| {
+            for (a, b) in probe(other).iter().flatten().zip(values.iter().flatten()) {
+                assert!((a - b).abs() < 2e-5, "n={n} {a} vs {b}");
+            }
+        };
+        u.rects[..n].reverse();
+        u.shapes[..n].reverse();
+        u.depth.as_flattened_mut()[..n].reverse();
+        check(&u);
+        if n < 8 {
+            let mut far = u;
+            far.count += 1.0;
+            far.rects[n][0] += 1000.0;
+            check(&far);
+        }
+    }
+    // n 个等距图元的均匀期望有独立闭式解。即使全都等距，法线和黑塞也必须有限。
+    u.rects.fill([64.25, 49.75, 13.0, 13.0]);
+    u.shapes.fill([13.0, 1.0, 0.0, 0.0]);
+    u.depth = [[1.0; 4]; 2];
+    for n in 1..=8 {
+        u.count = n as f32;
+        let expected = -4.0 - 15.0 * (u.count - 1.0) / (u.count + 1.0);
+        let c = probe(&u)[0];
+        assert!(c.iter().all(|x| x.is_finite()));
+        assert!((c[0] - expected).abs() < 1e-5 && (c[11] - expected).abs() < 1e-5, "n={n} {c:?}");
+    }
+    // 采样点落在外缘时 H=0，朝外法线仍是水平的。
+    u.count = 1.0;
+    u.rects[0][0] = 60.25;
+    let c = probe(&u)[0];
+    assert!((c[8] - 1.0).abs() < 1e-6 && c[9].abs() < 1e-6 && c[10].abs() < 1e-6);
+}
+
+/// 端到端时间含资源准备、提交和读回，只用于同一设备前后比较。首帧分开记，热帧取九次中位数。
+#[test]
+#[ignore = "手动基准：cargo test -p silky-chat --lib bench_field_modes -- --ignored --nocapture"]
+fn bench_field_modes() {
+    use std::time::Instant;
+    let Some(g) = gpu() else { return };
+    let bg = pattern(128, 96);
+    let mut modes = [None, None];
+    for n in 1..=MAX_SHAPES {
+        let mode = FieldMode::for_count(n);
+        let start = Instant::now();
+        let p = pipeline(&g.device, FORMAT, mode);
+        let setup = start.elapsed();
+        let cached = modes[usize::from(mode == FieldMode::Many)].get_or_insert_with(|| p.clone());
+        assert!(Arc::ptr_eq(&p, cached));
+        assert_eq!(p.mode, mode);
+        let mut u = uniform(128, 96, 36.0, 18.0, 15.0);
+        u.count = n as f32;
+        u.look[1] = 20.0;
+        for i in 0..n {
+            let t = i as f32 * 2.4;
+            u.rects[i] = [64.0 + 22.0 * t.cos(), 48.0 + 14.0 * t.sin(), 25.0, 18.0];
+            u.shapes[i] = [14.0, 0.6 + 0.07 * i as f32, 0.0, 0.0];
+            u.depth[i / 4][i % 4] = 0.2 + 0.07 * i as f32;
+        }
+        let measure = || {
+            let start = Instant::now();
+            let pixels = render(&g, &p, &u, None, &bg);
+            let elapsed = start.elapsed();
+            assert!(pixels.iter().flatten().all(|&x| value(x).is_finite()));
+            elapsed
+        };
+        let first = measure();
+        measure();
+        measure();
+        let mut warm = [(); 9].map(|_| measure());
+        warm.sort_unstable();
+        eprintln!("{n} 块，管线 {setup:?}，首帧 {first:?}，热帧中位数 {:?}", warm[4]);
+    }
+}

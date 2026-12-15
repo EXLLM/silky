@@ -18,7 +18,7 @@ use silky_flat::wgpu;
 use silky_shader::{join, wgsl, Hot, Wgsl};
 
 use crate::gpu::sky::{sky_polar, SkyPolar};
-use super::{spectrum_table, Bound, GlassDraw, GlassShape, GLASS_MARGIN, MAX_SHAPES, SPECTRUM_LEN};
+use super::{spectrum_table, Bound, FieldMode, GlassDraw, GlassShape, GLASS_MARGIN, MAX_SHAPES, SPECTRUM_LEN};
 use crate::data::store::{Crystal, GlassSettings};
 use crate::gpu::glass_optics::{Bands, BANDS};
 use crate::gpu::polar_optics::{self, Fourier, Rotation, TABLE_WIDTH};
@@ -458,6 +458,7 @@ impl LitPool {
 }
 
 pub(super) struct OpticPipeline {
+    mode: FieldMode,
     device: Arc<wgpu::Device>,
     format: wgpu::TextureFormat,
     pub(super) layout: wgpu::BindGroupLayout,
@@ -522,7 +523,7 @@ pub(super) struct PolarBind<'a> {
 }
 
 impl PolarView {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, all: &[wgpu::BindGroupLayoutEntry], format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, all: &[wgpu::BindGroupLayoutEntry], format: wgpu::TextureFormat, mode: FieldMode) -> Self {
         use wgpu::util::DeviceExt;
         let mut entries = all.to_vec();
         entries.push(entry(
@@ -533,10 +534,10 @@ impl PolarView {
         entries.push(texture_entry(9));
         entries.push(texture_entry(10));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("polar_layout"), entries: &entries });
-        let module = join(&[&COMMON, &VIEW, &POLAR_VIEW, &POLAR_ONE]).module(device, "polar_shader");
-        let pipeline = render_pipeline(device, "polar", &layout, &module, "vs", "fs", &[format]);
-        let module = join(&[&COMMON, &VIEW, &POLAR_VIEW, &POLAR_TWIN]).module(device, "polar_twin_shader");
-        let twin_pipeline = render_pipeline(device, "polar_twin", &layout, &module, "vs", "fs", &[format]);
+        let module = join(&[&COMMON, &super::GLASS_FIELD, &VIEW, &POLAR_VIEW, &POLAR_ONE]).module(device, "polar_shader");
+        let pipeline = render_pipeline(device, "polar", &layout, &module, "vs", "fs", &[format], mode);
+        let module = join(&[&COMMON, &super::GLASS_FIELD, &VIEW, &POLAR_VIEW, &POLAR_TWIN]).module(device, "polar_twin_shader");
+        let twin_pipeline = render_pipeline(device, "polar_twin", &layout, &module, "vs", "fs", &[format], mode);
         let map_entries = [
             all[0],
             entry(
@@ -546,9 +547,9 @@ impl PolarView {
             ),
         ];
         let map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("polar_map_layout"), entries: &map_entries });
-        let map_module = join(&[&COMMON, &POLAR]).module(device, "polar_map");
-        let map_pipeline = render_pipeline(device, "polar_map", &map_layout, &map_module, "vs_map", "fs_map", &[wgpu::TextureFormat::Rgba16Float; POLAR_LAYERS as usize]);
-        let twin_map_pipeline = render_pipeline(device, "polar_map_e", &map_layout, &map_module, "vs_map", "fs_map_e", &[wgpu::TextureFormat::Rgba16Float; POLAR_LAYERS as usize]);
+        let map_module = join(&[&COMMON, &super::GLASS_FIELD, &POLAR]).module(device, "polar_map");
+        let map_pipeline = render_pipeline(device, "polar_map", &map_layout, &map_module, "vs_map", "fs_map", &[wgpu::TextureFormat::Rgba16Float; POLAR_LAYERS as usize], mode);
+        let twin_map_pipeline = render_pipeline(device, "polar_map_e", &map_layout, &map_module, "vs_map", "fs_map_e", &[wgpu::TextureFormat::Rgba16Float; POLAR_LAYERS as usize], mode);
         // 傅里叶表在上、旋光表接在下面（polar.wgsl 的 lut_texel）
         let t = polar_optics::tables();
         let texels: Vec<[f32; 4]> = t.fourier.texels.iter().chain(&t.rotation.texels).copied().collect();
@@ -650,6 +651,7 @@ impl PolarView {
 }
 
 /// 不透明地输出的一条渲染管线（外缘的覆盖率、投影都在线性光里算好了）
+#[allow(clippy::too_many_arguments)]
 fn render_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -658,6 +660,7 @@ fn render_pipeline(
     vs: &str,
     fs: &str,
     formats: &[wgpu::TextureFormat],
+    mode: FieldMode,
 ) -> wgpu::RenderPipeline {
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -672,7 +675,7 @@ fn render_pipeline(
             module,
             entry_point: Some(fs),
             targets: &formats.iter().map(|&format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect::<Vec<_>>(),
-            compilation_options: Default::default(),
+            compilation_options: mode.options(),
         }),
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
         depth_stencil: None,
@@ -698,15 +701,15 @@ fn trim() {
     }
 }
 
-pub(super) fn pipeline(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat) -> Arc<OpticPipeline> {
+pub(super) fn pipeline(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat, mode: FieldMode) -> Arc<OpticPipeline> {
     on_idle_trim(trim);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.retain(|p| Arc::ptr_eq(&p.device, device));
-    if let Some(p) = cache.iter_mut().find(|p| p.format == format) {
-        p.refresh(device, || Arc::new(OpticPipeline::new(device, format)));
+    if let Some(p) = cache.iter_mut().find(|p| p.format == format && p.mode == mode) {
+        p.refresh(device, || Arc::new(OpticPipeline::with_mode(device, format, mode)));
         return Arc::clone(p);
     }
-    let p = Hot::new(device, || Arc::new(OpticPipeline::new(device, format)));
+    let p = Hot::new(device, || Arc::new(OpticPipeline::with_mode(device, format, mode)));
     let shared = Arc::clone(&p);
     cache.push(p);
     shared
@@ -752,7 +755,12 @@ fn small_texture(device: &wgpu::Device, label: &str, width: u32, usage: wgpu::Te
 }
 
 impl OpticPipeline {
+    #[cfg(test)]
     fn new(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat) -> Self {
+        Self::with_mode(device, format, FieldMode::Small)
+    }
+
+    fn with_mode(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat, mode: FieldMode) -> Self {
         let base = [
             uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, true, size_of::<OpticUniform>()),
             texture_entry(1),
@@ -766,14 +774,14 @@ impl OpticPipeline {
         all.push(texture_entry(6));
         all.push(entry(7, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("optic_layout"), entries: &all });
-        let module = join(&[&COMMON, &VIEW, &PLAIN]).module(device, "optic_shader");
-        let pipeline = render_pipeline(device, "optic", &layout, &module, "vs", "fs", &[format]);
-        let lit_pipeline = render_pipeline(device, "optic_lit", &lit_layout, &module, "vs_full", "fs_lit", &[wgpu::TextureFormat::Rgba16Float]);
+        let module = join(&[&COMMON, &super::GLASS_FIELD, &VIEW, &PLAIN]).module(device, "optic_shader");
+        let pipeline = render_pipeline(device, "optic", &layout, &module, "vs", "fs", &[format], mode);
+        let lit_pipeline = render_pipeline(device, "optic_lit", &lit_layout, &module, "vs_full", "fs_lit", &[wgpu::TextureFormat::Rgba16Float], mode);
         let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("optic_mip_layout"),
             entries: &[entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false })],
         });
-        let mip_pipeline = render_pipeline(device, "optic_mip", &mip_layout, &MIP.module(device, "optic_mip"), "vs_full", "fs_mip", &[wgpu::TextureFormat::Rgba16Float]);
+        let mip_pipeline = render_pipeline(device, "optic_mip", &mip_layout, &MIP.module(device, "optic_mip"), "vs_full", "fs_mip", &[wgpu::TextureFormat::Rgba16Float], FieldMode::Small);
         let lit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("optic_lit_sampler"),
             address_mode_u: wgpu::AddressMode::MirrorRepeat,
@@ -808,14 +816,15 @@ impl OpticPipeline {
                     uniform_entry(7, wgpu::ShaderStages::COMPUTE, true, size_of::<BakeRange>()),
                 ],
             });
-            let module = join(&[&COMMON, &BAKE]).module(device, "optic_bake");
+            let module = join(&[&COMMON, &super::GLASS_FIELD, &BAKE]).module(device, "optic_bake");
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("optic_bake_layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
             let make = |name: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None })
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: mode.options(), cache: None })
             };
             Bake { trace: make("bake_trace"), splat: make("bake_splat"), resolve: make("bake_resolve"), layout }
         });
         Self {
+            mode,
             device: device.clone(),
             format,
             layout,
@@ -842,7 +851,7 @@ impl OpticPipeline {
 
     /// 偏振玻璃的两遍：第一次用到时才建（傅里叶表要在 CPU 上积一次）
     pub(super) fn polar(&self, queue: &wgpu::Queue) -> &PolarView {
-        self.polar.get_or_init(|| PolarView::new(&self.device, queue, &self.all, self.format))
+        self.polar.get_or_init(|| PolarView::new(&self.device, queue, &self.all, self.format, self.mode))
     }
 
     /// 偏振玻璃这一帧的偏振图（见 PolarView::map）。两面都没贴膜时没有：应力看不见，按光学玻璃画（逐位一样）
@@ -1236,7 +1245,7 @@ impl GlassDraw {
         let b = cx.info.bounds;
         let area = [b.x, b.y, b.width, b.height];
         let (u, size) = self.liquid_uniform(area, cx.info.viewport.map(|v| v as f32), presence, self.shift(&cx.info));
-        let p = pipeline(cx.device, cx.info.target_format);
+        let p = pipeline(cx.device, cx.info.target_format, FieldMode::for_count(self.shapes.len()));
         let (offset, _) = cx.uniforms.push(std::slice::from_ref(&u));
         let buffer = cx.uniforms.buffer().clone();
         let (device, queue, frame) = (cx.device.clone(), cx.queue.clone(), cx.frame);
@@ -1269,7 +1278,7 @@ impl GlassDraw {
 
     /// 光学玻璃的这一帧：参数、光照图、绑定（见 CustomDraw::filter_backdrop）
     pub(super) fn filter_optic(&self, cx: &mut BackdropContext<'_>) {
-        let p = pipeline(cx.device, cx.info.target_format);
+        let p = pipeline(cx.device, cx.info.target_format, FieldMode::for_count(self.shapes.len()));
         p.write_spectrum(cx.queue);
         let [rx, ry, rw, rh] = cx.region;
         let tex = cx.texture.texture();

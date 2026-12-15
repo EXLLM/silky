@@ -197,7 +197,7 @@ fn verify(b: &Bench, seed: u64, frames: u32) -> u32 {
     bad
 }
 
-/// 一直滚着，滚动途中（层还挪开着、没有落下）的画面与同一时刻整个重画的对照。返回对不上的次数。
+/// 一直滚着，滚动途中（含直接更新平表、不走动画层的滚动）的画面与同一时刻整个重画的对照。返回对不上的次数。
 /// 入场的字隔一阵才有空档：只在没有按时间求值的层的帧上对照
 fn verify_scroll(b: &Bench, seed: u64, frames: u32, x: f32, y: f32) -> u32 {
     let mut s = seed | 1;
@@ -217,7 +217,7 @@ fn verify_scroll(b: &Bench, seed: u64, frames: u32, x: f32, y: f32) -> u32 {
             b.h.wheel(x, y, dy * 0.37);
         }
         let drew = b.h.frame();
-        if n % 11 == 10 && drew && b.h.layers_moving() && !b.h.timed_layers_moving() {
+        if n % 11 == 10 && drew && !b.h.timed_layers_moving() {
             checks += 1;
             let before = b.h.screenshot().ok();
             let (diff, r) = b.h.verify(3).expect("对照");
@@ -235,7 +235,8 @@ fn verify_scroll(b: &Bench, seed: u64, frames: u32, x: f32, y: f32) -> u32 {
         std::thread::sleep(Duration::from_micros(4000));
     }
     println!("滚动途中，种子 {seed}：对照 {checks} 次，对不上 {bad} 次");
-    bad
+    // 没采到任何帧也算验证失败，避免把跳过全部对照当作通过。
+    bad + u32::from(checks == 0)
 }
 
 fn main() {
@@ -253,8 +254,10 @@ fn main() {
     let only = std::env::args().nth(2);
     let h = Headless::launch(Size::new(Px(W), Px(H)), 1.5, Duration::from_micros(6944), silky_chat::launch);
     let b = Bench { h, shots };
+    let _ = b.h.take_stats();
     let want = |name: &str| only.as_deref().is_none_or(|o| name.contains(o));
     b.settle();
+    println!("== 00-launch\n{}", b.h.take_stats());
     b.shot("00-launch");
     // 打开对话记录抽屉，点第一条
     b.h.click(36.0, 28.0);

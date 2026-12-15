@@ -93,16 +93,15 @@ pub(crate) fn bitmap_glyph(font: &FontRef, gid: u32, ppem: f32) -> Option<Raster
         Origin::BottomLeft => -f64::from(g.bearing_y * font_scale + g.inner_bearing_y * sy + g.height as f32 * sy),
     };
     let (x0, y0, w, h, out) = resample(&src, g.width as usize, g.height as usize, f64::from(sx), f64::from(sy), left, top)?;
-    let data = out
-        .iter()
-        .flat_map(|p| {
-            let a = p[3].clamp(0.0, 1.0);
-            if a <= 0.0 {
-                return [0; 4];
-            }
-            [to_srgb8(p[0] / a), to_srgb8(p[1] / a), to_srgb8(p[2] / a), (a * 255.0 + 0.5) as u8]
-        })
-        .collect();
+    let mut data = Vec::with_capacity(w * h * 4);
+    for p in &out {
+        let a = p[3].clamp(0.0, 1.0);
+        if a <= 0.0 {
+            data.extend_from_slice(&[0; 4]);
+        } else {
+            data.extend_from_slice(&[to_srgb8(p[0] / a), to_srgb8(p[1] / a), to_srgb8(p[2] / a), (a * 255.0 + 0.5) as u8]);
+        }
+    }
     Some(RasterizedGlyph { left: x0, top: -y0, width: w as u32, height: h as u32, data, color: true })
 }
 
@@ -231,16 +230,15 @@ pub(crate) fn colr_glyph(font: &FontRef, gid: u32, ppem: f32, location: Location
             }
         }
     }
-    let data = canvas
-        .iter()
-        .flat_map(|p| {
-            if p[3] <= 0.0 {
-                return [0; 4];
-            }
+    let mut data = Vec::with_capacity(w * h * 4);
+    for p in &canvas {
+        if p[3] <= 0.0 {
+            data.extend_from_slice(&[0; 4]);
+        } else {
             let u = |v: f32| ((v / p[3]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            [u(p[0]), u(p[1]), u(p[2]), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
-        })
-        .collect();
+            data.extend_from_slice(&[u(p[0]), u(p[1]), u(p[2]), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
+        }
+    }
     Some(RasterizedGlyph { left: l, top: -t, width: w as u32, height: h as u32, data, color: true })
 }
 

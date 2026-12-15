@@ -144,11 +144,28 @@ impl RiseText {
         // 问最小内容宽度（收缩的格子最窄能到多少）：最长的那个词。按不折行的宽度回答的话，
         // 窄格子里放不下的字（表格单元格）就不肯收，一整行横穿到隔壁的格子上
         if known.width.is_none() && matches!(available.width, Room::Min) && !nowrap {
-            return *gauge.least.get_or_insert_with(|| {
-                let lines: Vec<TextBlock> = ts.paragraphs(self.text.clone(), self.font_size, &self.runs(), Fold::NONE);
-                let w = lines.iter().map(TextBlock::min_content_width).fold(Px(0.0), Px::max);
-                Size::new(w, line_height * lines.len().max(1) as f32)
-            });
+            if let Some(least) = gauge.least {
+                return least;
+            }
+            let lines = if let Some(m) = gauge.wide.iter().find(|m| m.wrap_width.is_none()) {
+                let w = m.lines.as_slice().iter().map(TextBlock::min_content_width).fold(Px(0.0), Px::max);
+                let s = Size::new(w, line_height * m.lines.as_slice().len().max(1) as f32);
+                gauge.least = Some(s);
+                return s;
+            } else {
+                ts.paragraphs(self.text.clone(), self.font_size, &self.runs(), Fold::NONE)
+            };
+            let w = lines.iter().map(TextBlock::min_content_width).fold(Px(0.0), Px::max);
+            let least = Size::new(w, line_height * lines.len().max(1) as f32);
+            let mut acc = Size::new(Px(0.0), Px(0.0));
+            for l in &lines {
+                let s = l.size(line_height);
+                acc.width = acc.width.max(s.width);
+                acc.height += s.height;
+            }
+            gauge.wide.push(Measured { wrap_width: None, size: acc, soft_wrapped: false, lines: MeasuredLines::Owned(lines) });
+            gauge.least = Some(least);
+            return least;
         }
         let width = known
             .width
@@ -158,12 +175,12 @@ impl RiseText {
             })
             .and_then(wrap_for)
             .filter(|_| !nowrap);
-        if let Some(m) = gauge.wide.iter().find(|m| m.wrap_width == width) {
+        if let Some(m) = gauge.wide.iter().find(|m| width.map_or(m.wrap_width.is_none(), |w| m.reusable(w))) {
             return m.size;
         }
-        // 定稿文本按同一宽度重新整形必然得到同样的分行：直接报告缓存尺寸。
+        // 文本与样式匹配时，同一宽度会得到同样的分行：直接报告缓存尺寸。
         // 不记录测量结果，摆放时判定排版未过期，沿用缓存布局
-        let cached = self.cache.as_ref().filter(|_| self.frozen).and_then(|c| c.layout_for(&self.text, &self.font, self.font_size, line_height, self.runs_sig()));
+        let cached = self.cache.as_ref().and_then(|c| c.layout_for(&self.text, self.frozen, &self.font, self.font_size, line_height, self.runs_sig()));
         if let Some(hit) = cached.and_then(|l| l.measure_hit(width)) {
             return hit;
         }
@@ -176,7 +193,7 @@ impl RiseText {
             acc.height += s.height;
             soft_wrapped |= l.rows.len() > 1;
         }
-        gauge.wide.push(Measured { wrap_width: width, size: acc, soft_wrapped, lines: shaped });
+        gauge.wide.push(Measured { wrap_width: width, size: acc, soft_wrapped, lines: MeasuredLines::Owned(shaped) });
         acc
     }
 
@@ -224,7 +241,7 @@ impl RiseText {
         let more = more.get();
         paint_strikes(&layout, pre, bounds, pane);
         paint_ghosts(pre, bounds, pane);
-        if more || !pre.ghosts.is_empty() {
+        if more || pre.reflow.is_some() || !pre.ghosts.is_empty() {
             pane.request_frame();
         }
     }

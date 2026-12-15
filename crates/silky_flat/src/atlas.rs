@@ -242,10 +242,13 @@ impl Page {
     /// 到了上限，上次还块之后剩的地方又用掉了一半：该看看哪些块没人用了。
     /// 或者照上一帧新占的再来两帧就没有空行了：页面缩放途中每帧都是新字号（精确档每帧一整屏），等用掉一半再记，
     /// 记的那一帧还要再装一整屏，会在半帧里装满、那一帧缺字。按行算（行里的空段不一定装得下），宁可早记
+    /// 刚标记过且只新增了零星字形时，不因各行都留有字形而重复标记。
     fn crowded(&self) -> bool {
         let area = self.size * self.size;
         let rows = self.alloc.rows_used() * self.size;
-        self.size >= self.limit && (2 * self.alloc.used > self.kept + area || self.last_fresh > 0 && rows.saturating_add(2 * self.last_fresh) > area)
+        let pressure = self.alloc.used > self.kept + area / 64 || self.last_fresh > area / 64;
+        self.size >= self.limit && (2 * self.alloc.used > self.kept + area
+            || self.last_fresh > 0 && pressure && rows.saturating_add(2 * self.last_fresh) > area)
     }
 
     fn clear(&mut self) {
@@ -267,6 +270,7 @@ pub(crate) struct GlyphAtlas {
     pub mono: Page,
     pub color: Page,
     map: FastMap<GlyphKey, Slot>,
+    misses: std::collections::VecDeque<GlyphKey>,
     /// map 前面的一层直接映射：一屏字一帧要查上万次，几乎都是上一帧查过的，整张表又大到放不进一级缓存
     recent: Box<[Option<RecentGlyph>]>,
     /// 清空过或要重新记用到哪些字形的次数：之后先前拿到的块都要重新查
@@ -291,7 +295,12 @@ fn recent_slot(p: &GlyphKey) -> usize {
 
 impl GlyphAtlas {
     pub(crate) fn new() -> Self {
-        Self { mono: Page::new(MONO_INITIAL), color: Page::new(COLOR_INITIAL), map: FastMap::default(), recent: vec![None; RECENT].into_boxed_slice(), generation: 0, frame: 0, marking: None }
+        Self { mono: Page::new(MONO_INITIAL), color: Page::new(COLOR_INITIAL), map: FastMap::default(), misses: Default::default(), recent: vec![None; RECENT].into_boxed_slice(), generation: 0, frame: 0, marking: None }
+    }
+
+    /// 贴图随渲染器重建，留在排版缓存里的旧坐标也要作废。
+    pub(crate) fn reset(&mut self) {
+        *self = Self { generation: self.generation + 1, ..Self::new() };
     }
 
     /// 显卡的贴图尺寸上限（渲染器每帧告诉它）：页面不加倍到超过它
@@ -330,11 +339,22 @@ impl GlyphAtlas {
     /// 一段字要用的字形先一起看一遍：没见过的够多（缩放换了档，整段都是新字号）就一批栅格化，分给几个线程（见 Typesetter::rasterize_many），
     /// 之后 glyph 逐个来取时都已经在了。不多的照旧在取的时候一个个画
     pub(crate) fn prefetch(&mut self, keys: &[GlyphKey], ts: &Typesetter) {
-        let mut fresh: Vec<GlyphKey> = Vec::new();
+        if self.mono.full && self.color.full {
+            return;
+        }
+        let mut fresh = smallvec::SmallVec::<[GlyphKey; 24]>::new();
+        let mut seen = FastMap::default();
         for p in keys {
-            if !self.map.contains_key(p) && !fresh.contains(p) {
-                fresh.push(*p);
+            if self.map.contains_key(p) { continue; }
+            if fresh.len() < fresh.inline_size() {
+                if fresh.contains(p) { continue; }
+            } else {
+                if seen.is_empty() {
+                    seen.extend(fresh.iter().map(|&key| (key, ())));
+                }
+                if seen.insert(*p, ()).is_some() { continue; }
             }
+            fresh.push(*p);
         }
         if fresh.len() < PREFETCH_MIN {
             return;
@@ -345,20 +365,32 @@ impl GlyphAtlas {
     }
 
     fn insert(&mut self, p: &GlyphKey, ts: &Typesetter) -> Option<Tile> {
+        if self.mono.full && self.color.full {
+            return None;
+        }
         let g = ts.rasterize(p);
         self.store(p, g)
+    }
+
+    // 空字形没有可回收的贴图块，单独限制历史字号和相位的数量。
+    fn remember_miss(&mut self, key: GlyphKey) {
+        if self.misses.len() == 4096 && let Some(old) = self.misses.pop_front() {
+            self.map.remove(&old);
+        }
+        self.misses.push_back(key);
+        self.map.insert(key, Slot { tile: None, seen: self.frame });
     }
 
     /// 栅格化好的字形装进页里，记下块（画不出、太大的也记下，不再栅格化）
     fn store(&mut self, p: &GlyphKey, g: Option<crate::typeset::RasterizedGlyph>) -> Option<Tile> {
         let Some(g) = g else {
-            self.map.insert(*p, Slot { tile: None, seen: self.frame });
+            self.remember_miss(*p);
             return None;
         };
         let page = if g.color { &mut self.color } else { &mut self.mono };
         // 不画，也记下来不再栅格化。算作“装满”的话，整页每帧清空一次，别的字形全跟着重新栅格化
         if page.oversized(g.width, g.height) {
-            self.map.insert(*p, Slot { tile: None, seen: self.frame });
+            self.remember_miss(*p);
             return None;
         }
         let (x, y) = page.allocate(g.width, g.height)?;
@@ -482,6 +514,34 @@ mod tests {
         assert_eq!(s.allocate(10, 20), Some((0, 40)));
         assert_eq!(s.allocate(10, 8), Some((10, 40)), "开不了新行：放进最矮的、放得下的行");
         assert_eq!(s.allocate(60, 8), None, "哪一行都放不下才算满");
+    }
+
+    #[test]
+    fn fragmented_page_does_not_mark_again_for_one_small_glyph() {
+        let mut page = Page::new(1024);
+        page.limit = page.size;
+        for _ in 0..16 {
+            assert!(page.alloc.allocate(1024, 64).is_some());
+        }
+        for y in (0..1024).step_by(64) {
+            page.alloc.deallocate(64, y, 960, 64);
+        }
+        page.kept = page.alloc.used;
+        assert!(page.alloc.allocate(8, 8).is_some());
+        page.last_fresh = 64;
+        assert!(!page.crowded());
+        page.last_fresh = 1024 * 64;
+        assert!(page.crowded());
+    }
+
+    #[test]
+    fn empty_glyph_cache_is_bounded() {
+        let mut a = GlyphAtlas::new();
+        for g in 0..8192 {
+            a.store(&GlyphKey { font: FontId(0), glyph: GlyphId(g), size_bits: 0, sub_x: 0, sub_y: 0 }, None);
+        }
+        assert_eq!(a.map.len(), 4096);
+        assert!(a.map.keys().all(|k| k.glyph.0 >= 4096));
     }
 
     #[test]

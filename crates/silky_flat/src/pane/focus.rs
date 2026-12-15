@@ -161,8 +161,11 @@ impl Pane {
     /// 这里面的字会竖直地动（滚动的内容，见 motion.rs 的 Motion::live）：字形一次栅格化好四个竖直的 1/4 像素位置，
     /// 动起来时挪到哪个位置由显卡按所在层的平移去取，不用重画、也不用再栅格化。静止时也取这种块，起步那一帧不必把一屏的字重新栅格化
     pub fn with_text_phases<R>(&mut self, on: bool, f: impl FnOnce(&mut Pane) -> R) -> R {
-        let outer = self.at.text_phases;
-        self.at.text_phases |= on;
+        self.with_text_phases_exact(self.at.text_phases || on, f)
+    }
+
+    pub(crate) fn with_text_phases_exact<R>(&mut self, on: bool, f: impl FnOnce(&mut Pane) -> R) -> R {
+        let outer = std::mem::replace(&mut self.at.text_phases, on);
         let r = f(self);
         self.at.text_phases = outer;
         r

@@ -2,7 +2,7 @@
 
 use bytemuck::Zeroable;
 use crate::flat::*;
-use crate::fx::{ease_in_out, ease_out, APPEAR_BLUR, APPEAR_RISE};
+use crate::fx::{ease_in_out, ease_out, press_bounce, APPEAR_BLUR, APPEAR_RISE};
 use crate::*;
 use smallvec::SmallVec;
 
@@ -12,9 +12,10 @@ use crate::motion::*;
 use crate::paints::self;
 use crate::slots::Acc;
 use crate::style::*;
-use crate::ui::{STRIP_BOUNCE, STRIP_DRIVEN, STRIP_SLIDES, SWAP_RELOAD};
+use crate::ui::{STRIP_BOUNCE, STRIP_DRAWER, STRIP_DRIVEN, STRIP_SLIDES, STRIP_SOFT_ENTRY, SWAP_RELOAD};
 
 use super::*;
+use super::paint::solid_linked_bar;
 
 impl<A: 'static> Engine<A> {
     /// 各滚动区域走到此刻
@@ -51,9 +52,8 @@ impl<A: 'static> Engine<A> {
             if self.s.scroll[at] != to {
                 self.s.scroll[at] = to;
                 self.due(at as u32);
+                self.mem.scroll.insert(self.cur.rows[i].id, to);
             }
-            let id = self.cur.rows[i].id;
-            self.mem.scroll.insert(id, to);
         }
         for &(row, lo, hi, total) in &self.cur.windows {
             let at = self.slot[row as usize] as usize;
@@ -95,14 +95,18 @@ impl<A: 'static> Engine<A> {
             // 新露出来的：行、槽、方向（1 自下而上浮起、-1 自上而下落下）、上缘
             let mut fresh: SmallVec<[(u32, u32, f32, f32); 16]> = SmallVec::new();
             let mut last = f64::NEG_INFINITY;
-            for j in 0..self.reveal_rows.len() {
-                let (i, of) = self.reveal_rows[j];
-                if of != scroll {
-                    continue;
-                }
+            let start = if k == 0 { 0 } else { self.reveal_end[k - 1] };
+            for j in start..self.reveal_end[k] {
+                let (i, _) = self.reveal_rows[j];
                 let at = self.slot[i as usize];
                 let o = self.s.out[at as usize];
-                if self.s.live[at as usize].as_ref().is_none_or(|l| l.entry.is_none()) {
+                let (top, h) = (o.y - content - off, o.height);
+                let seen = if h > 0.0 && vh > 0.0 { (top + h).min(vh) - top.max(0.0) } else { 0.0 };
+                let has_entry = self.s.live[at as usize].as_ref().is_some_and(|l| l.entry.is_some());
+                if !has_entry && seen <= 0.0 {
+                    continue;
+                }
+                if !has_entry {
                     self.due(at);
                 }
                 let it = self.s.live[at as usize].get_or_insert_with(Box::default).entry.get_or_insert(Entrance::HIDDEN);
@@ -118,11 +122,9 @@ impl<A: 'static> Engine<A> {
                         continue;
                     }
                 }
-                let (top, h) = (o.y - content - off, o.height);
                 if h <= 0.0 || vh <= 0.0 {
                     continue;
                 }
-                let seen = (top + h).min(vh) - top.max(0.0);
                 if it.shown {
                     if seen <= 0.0 {
                         *it = Entrance::HIDDEN;
@@ -197,6 +199,11 @@ impl<A: 'static> Engine<A> {
 
     /// 节点表：滚动、动画、排版挪动都只到这里为止。只算这一帧动过的
     pub fn nodes(&mut self) {
+        self.position_nodes();
+        self.finish_nodes();
+    }
+
+    pub(super) fn position_nodes(&mut self) {
         self.step_scrolls();
         self.step_reveals();
         for k in 0..self.pulse_rows.len() {
@@ -214,7 +221,22 @@ impl<A: 'static> Engine<A> {
         }
         self.step_groups();
         self.step_nodes();
+        // 滚动和裁切已经更新。保留光晕的最大扩展范围，避免动画缩回时误停。
+        self.pulse_visible = self.pulse_rows.iter().any(|&row| {
+            let layer = self.layer.borrow();
+            let n = &layer.nodes[self.slot[row as usize] as usize];
+            if n.clip == 0.0 || self.cur.is_swept(row) {
+                return true;
+            }
+            let [x, y, w, h] = self.placed(row as usize, &layer);
+            let [l, t, r, b] = layer.resolved_clip(n.clip as usize).rect;
+            let pad = PULSE_GROW * self.scale * 0.5;
+            l < r && t < b && x - pad < r && x + w + pad > l && y - pad < b && y + h + pad > t
+        });
         self.step_blurred();
+    }
+
+    pub(super) fn finish_nodes(&mut self) {
         if !self.bar_rows.is_empty() {
             let all = std::mem::take(&mut self.bars_due);
             // 只是外面整个挪了：光标底下换了谁还是要看。刚停稳的也要再摆一次，落到终点
@@ -272,17 +294,37 @@ impl<A: 'static> Engine<A> {
         r.len > 1 && (!still || m.glide > 0.0 || m.enter > 0.0 || m.shift > 0.0 || m.grow > 0.0 || self.items[i] || faded(m.hover) || faded(m.press) || turning() || swung())
     }
 
+    // 只提升绑定根下、子项全为普通叶子的硬裁切。嵌套裁切、滚动、渐隐和独立动画仍按窗口坐标求交。
+    fn local_cut(&self, i: usize) -> bool {
+        let r = &self.cur.rows[i];
+        if r.len < 2 || self.cur.parent[i] != 0 || self.cur.pose_groups.first() != Some(&0) {
+            return false;
+        }
+        let st = r.style();
+        !st.scroll && !st.tall_clip && st.fade == 0.0 && r.extra == 0
+            && st.moves == Moves::NONE && r.flags & !(flag::HIT | flag::BLOCK) == 0
+            && self.s.live[self.slot[i] as usize].is_none()
+            && self.cur.rows[i + 1..i + r.len as usize].iter().all(|child| {
+                child.len == 1 && !child.style().clip && !child.style().scroll
+                    && child.style().moves == Moves::NONE && child.flags & !(flag::HIT | flag::BLOCK) == 0
+            })
+    }
+
     /// 行变了：定下哪些行占一组、占一个裁切区，各个节点指着哪一组、裁在哪
     fn tie(&mut self) {
         let all = std::mem::take(&mut self.all_due);
         self.bearers.clear();
         let layer = self.layer.clone();
         let mut layer = layer.borrow_mut();
+        // 绑定行已按先序排序，和节点一起扫描。未绑定的叶子不增加记录。
+        let mut next_group = 0;
         for i in 0..self.cur.rows.len() {
             let at = self.slot[i] as usize;
             let r = &self.cur.rows[i];
             let (st, kids) = (r.style(), r.len > 1);
-            let want = [self.carries(i), kids && st.scroll, st.clip || (kids && st.moves.grow > 0.0)];
+            let bound = self.cur.pose_groups.get(next_group) == Some(&(i as u32));
+            next_group += usize::from(bound);
+            let want = [(bound && kids) || self.carries(i), kids && st.scroll, st.clip || (kids && st.moves.grow > 0.0)];
             let mut recs = self.s.recs[at];
             for (rec, want) in [&mut recs.group, &mut recs.inner, &mut recs.cut].into_iter().zip(want) {
                 if want && *rec == 0 {
@@ -294,10 +336,15 @@ impl<A: 'static> Engine<A> {
                 }
             }
             self.s.recs[at] = recs;
-            if want.contains(&true) {
+            let [group, clip] = self.above(i);
+            let local = want == [false, false, true] && group != 0 && clip == 0 && self.local_cut(i);
+            if self.s.local_cut[at] != local {
+                self.s.local_cut[at] = local;
+                self.due(at as u32);
+            }
+            if !local && want.contains(&true) {
                 self.bearers.push(i as u32);
             }
-            let [group, clip] = self.above(i);
             let tied = [if recs.group != 0 { recs.group } else { group }, if recs.cut != 0 { recs.cut } else { clip }];
             if all || self.s.tied[at] != tied || self.s.over[at] != [group, clip] {
                 (self.s.tied[at], self.s.over[at]) = (tied, [group, clip]);
@@ -358,10 +405,6 @@ impl<A: 'static> Engine<A> {
                 a.d[0] += x.value(now);
                 a.d[1] += y.value(now);
             }
-            if let Some(e) = l.entry.filter(|_| self.items[i]) {
-                a.opacity *= e.alpha.value(now).clamp(0.0, 1.0);
-                a.d[1] += e.dy.value(now);
-            }
             if let Some((born, delay)) = l.born {
                 let k = ((now - born) as f32 - delay) / st.moves.enter.max(1e-3);
                 if k < 1.0 {
@@ -369,6 +412,17 @@ impl<A: 'static> Engine<A> {
                     a.d[1] += APPEAR_RISE * (1.0 - e);
                     a.opacity *= e;
                     a.blur = a.blur.max(APPEAR_BLUR * (1.0 - e));
+                }
+            }
+        }
+        if self.items[i] {
+            match l.and_then(|l| l.entry) {
+                Some(e) => {
+                    a.opacity *= e.alpha.value(now).clamp(0.0, 1.0);
+                    a.d[1] += e.dy.value(now);
+                }
+                None => {
+                    a.opacity = 0.0;
                 }
             }
         }
@@ -408,7 +462,10 @@ impl<A: 'static> Engine<A> {
     }
 
     fn stir_up(&mut self, rec: u32) {
-        (self.stirred, self.hover_due) = (true, true);
+        self.stirred = true;
+        if self.mouse.is_some() || !self.hovered.is_empty() {
+            self.hover_due = true;
+        }
         if !std::mem::replace(&mut self.stir[rec as usize], true) {
             self.stirs.push(rec);
         }
@@ -421,7 +478,10 @@ impl<A: 'static> Engine<A> {
         let changed = layer.set_clip(rec, FlatClip::pose([a.d[0] * s, a.d[1] * s], a.opacity));
         if own {
             // 外面挪了、自己正好又挪回来的，相对外面还是动了
-            (self.stirred, self.hover_due) = (true, true);
+            self.stirred = true;
+            if self.mouse.is_some() || !self.hovered.is_empty() {
+                self.hover_due = true;
+            }
             self.strayed.push(i as u32);
         }
         if changed || was != a {
@@ -577,11 +637,18 @@ impl<A: 'static> Engine<A> {
                 }
             }
             let [group, clip] = self.s.tied[slot];
+            if self.s.local_cut[slot] && layer.set_clip(clip, FlatClip::local(rect, group, shift)) {
+                layer.shifted(self.inner_span(i, false), clip);
+                self.stir_up(clip);
+            }
             let n = FlatNode { rect, shift, opacity: mine.opacity, paint: 0.0, clip: clip as f32, ink: ink as f32, group: group as f32, pad: 0.0 };
             let was = layer.nodes[slot];
             let faded = self.cur.rows[i].is(flag::CELL) && was.opacity != n.opacity;
             if layer.set_node(at, n, span) && (faded || (was.rect, was.shift, was.clip, was.group) != (n.rect, n.shift, n.clip, n.group)) {
-                (self.stirred, self.hover_due) = (true, true);
+                self.stirred = true;
+                if self.mouse.is_some() || !self.hovered.is_empty() {
+                    self.hover_due = true;
+                }
                 self.strayed.push(i as u32);
             }
         }
@@ -592,13 +659,35 @@ impl<A: 'static> Engine<A> {
     /// 入场途中糊着的字
     fn step_blurred(&mut self) {
         self.blurred.clear();
-        if !self.hazes && !self.live.iter().any(|&at| self.s.live[at as usize].as_ref().is_some_and(|l| l.born.is_some()) || self.blurs) {
+        if self.hazes || self.blurs {
+            for k in 0..self.worded_rows.len() {
+                let i = self.worded_rows[k] as usize;
+                if self.total(i).blur > 0.05 {
+                    self.blurred.push(i as u32);
+                }
+            }
             return;
         }
-        for (i, r) in self.cur.rows.iter().enumerate() {
-            if r.worded() && r.flags & (flag::SWAP | flag::DRAW) == 0 && self.total(i).blur > 0.05 {
-                self.blurred.push(i as u32);
+        for k in 0..self.live.len() {
+            let at = self.live[k];
+            if self.s.live[at as usize].as_ref().is_none_or(|l| l.born.is_none()) {
+                continue;
             }
+            let row = self.row_of.get(at as usize).copied().unwrap_or(u32::MAX) as usize;
+            if row >= self.cur.rows.len() {
+                continue;
+            }
+            let end = row + self.cur.rows[row].len as usize;
+            for i in row..end {
+                let r = self.cur.rows[i];
+                if r.worded() && r.flags & (flag::SWAP | flag::DRAW) == 0 && self.total(i).blur > 0.05 {
+                    self.blurred.push(i as u32);
+                }
+            }
+        }
+        if self.blurred.len() > 1 {
+            self.blurred.sort_unstable();
+            self.blurred.dedup();
         }
     }
 
@@ -611,11 +700,18 @@ impl<A: 'static> Engine<A> {
     }
 
     /// 亮条停稳在哪一行的按钮上（还在滑、正回弹的没有；交接途中跟着别的条走的没有：它画在领头的那里，不在自己原来的按钮上）
-    pub(super) fn resting_on(&self, i: usize) -> Option<usize> {
-        let bar = self.bars.get(&self.slot[i]).filter(|b| b.relay.is_none())?;
+    pub(super) fn resting_on_bar(&self, i: usize, bar: &Bar) -> Option<usize> {
+        if bar.relay.is_some() {
+            return None;
+        }
         let row = self.pointed(i, bar)?;
         let still = bar.press.is_none() && bar.rect.iter().all(|c| c.done(self.now, BAR_OMEGA, EPS_PX)) && bar.hit.is_none_or(|h| h.done(self.now));
         still.then_some(row as usize)
+    }
+
+    pub(super) fn resting_on(&self, i: usize) -> Option<usize> {
+        let bar = self.bars.get(&self.slot[i])?;
+        self.resting_on_bar(i, bar)
     }
 
     /// 移动亮条的节点：相对栏的左上角，点下去绕自身中心回弹；圆角跟着指着的按钮
@@ -635,19 +731,18 @@ impl<A: 'static> Engine<A> {
             let i = self.bar_rows[k] as usize;
             let at = self.slot[i] as usize;
             let p = self.cur.parent[i];
-            let bar = self.bars.get(&(at as u32)).copied().unwrap_or_default();
+            let Some(mut bar) = self.bars.remove(&(at as u32)) else { continue };
             let moving = bar.moving(now);
             if p == u32::MAX || !(moving || bar.live) {
+                self.bars.insert(at as u32, bar);
                 continue;
             }
-            if let Some(b) = self.bars.get_mut(&(at as u32)) {
-                b.live = moving;
-                if !moving {
-                    b.rect.iter_mut().chain([&mut b.vis]).for_each(|c| c.snap(c.to));
-                    b.hit = None;
-                    b.flying = false;
-                    b.slide = Slide::Off;
-                }
+            bar.live = moving;
+            if !moving {
+                bar.rect.iter_mut().chain([&mut bar.vis]).for_each(|c| c.snap(c.to));
+                bar.hit = None;
+                bar.flying = false;
+                bar.slide = Slide::Off;
             }
             let host = layer.nodes[self.slot[p as usize] as usize];
             let [x, y, w, h, radius] = bar.rect.map(|c| c.value(now, BAR_OMEGA, EPS_PX));
@@ -668,10 +763,10 @@ impl<A: 'static> Engine<A> {
             let pitch = r.num[3] * self.scale;
             let k = match bar.press {
                 // 正对着点的那一行才整个跟着缩
-                Some((t, q)) if rides && pitch > 0.0 => bounce((now - t) as f32).map_or(1.0, |k| 1.0 - (1.0 - k) * near((y + h * 0.5 - q.y) / pitch)),
+                Some((t, q)) if rides && pitch > 0.0 => press_bounce((now - t) as f32).map_or(1.0, |k| 1.0 - (1.0 - k) * near((y + h * 0.5 - q.y) / pitch)),
                 // 不等高的按钮之间换了选中的：滑过去的一路都在缩、弹（光标那一点还不在条上）
-                Some((t, _)) if r.extra & STRIP_BOUNCE != 0 => bounce((now - t) as f32).unwrap_or(1.0),
-                Some((t, q)) if q.x >= x && q.y >= y && q.x < x + w && q.y < y + h => bounce((now - t) as f32).unwrap_or(1.0),
+                Some((t, _)) if r.extra & STRIP_BOUNCE != 0 => press_bounce((now - t) as f32).unwrap_or(1.0),
+                Some((t, q)) if q.x >= x && q.y >= y && q.x < x + w && q.y < y + h => press_bounce((now - t) as f32).unwrap_or(1.0),
                 _ => 1.0,
             };
             let mut rect = [host.rect[0] + x + w * (1.0 - k) * 0.5, host.rect[1] + y + h * (1.0 - k) * 0.5, w.max(0.0) * k, h.max(0.0) * k];
@@ -681,7 +776,7 @@ impl<A: 'static> Engine<A> {
                 let mates: SmallVec<[[f32; 4]; 4]> = flights.iter().filter(|f| f.0 == bar.relay.unwrap_or(at as u32)).map(|f| f.1).collect();
                 flight_span(&mates, self.placed(p as usize, &layer))
             });
-            if let Some(c) = self.resting_on(i) {
+            if let Some(c) = self.resting_on_bar(i, &bar) {
                 let c = layer.nodes[self.slot[c] as usize];
                 (rect, shift) = (c.rect, c.shift);
                 if c.group as u32 != group {
@@ -691,7 +786,18 @@ impl<A: 'static> Engine<A> {
                     shift = [d[0] - g[0], d[1] - g[1]];
                 }
             }
-            let seen = bar.vis.value(now, BAR_VIS, EPS_VIS).clamp(0.0, 1.0);
+            let soft = r.extra & STRIP_SOFT_ENTRY != 0;
+            let seen = bar.presence(now, soft);
+            if soft && r.extra & STRIP_DRAWER == 0 && window.is_none() {
+                // 入场和退场共用同一进度。轮廓和投影随亮度一起舒展，反向时从当前的大小和位置接着走。
+                let rest = 1.0 - seen;
+                let inset_x = rect[2] * 0.04 * rest;
+                let inset_y = rect[3] * 0.12 * rest;
+                rect[0] += inset_x;
+                rect[1] += inset_y - 5.0 * self.scale * rest;
+                rect[2] -= 2.0 * inset_x;
+                rect[3] -= 2.0 * inset_y;
+            }
             let mut ride = 1.0;
             if rides && pitch > 0.0 {
                 let a = self.ride(p as usize, r.num[3], y / pitch);
@@ -704,39 +810,52 @@ impl<A: 'static> Engine<A> {
             // 应用自己画的条另拿显现的程度（见 drawn）
             let vis = if bar.veil { 0.0 } else if r.is(flag::DRAW) { 1.0 } else { seen };
             let mut n = FlatNode { rect, shift, opacity: self.s.mine[at].opacity * vis * ride, paint: 0.0, clip: clip as f32, ink: 0.0, group: group as f32, pad: 0.0 };
+            let (base, len) = self.s.own[at];
+            let shadow_style = solid_linked_bar(&r).then(|| {
+                bar.relay.and_then(|lead| self.row_of.get(lead as usize)).and_then(|&i| self.cur.rows.get(i as usize)).filter(|r| solid_linked_bar(r)).copied().unwrap_or(r)
+            });
+            let radii = [radius.max(0.0).min(rect[2].min(rect[3]) * 0.5); 4];
+            let mut changed = false;
+            for offset in 0..len.saturating_sub(1) {
+                let mut p = layer.paints[(base + offset) as usize];
+                if let Some(style) = shadow_style.as_ref().filter(|_| offset > 0) {
+                    p = self.bar_shadow(style, bar.shadow.as_deref(), offset as usize - 1).unwrap_or_else(FlatPaint::zeroed);
+                    p.fill2 = p.fill2.map(|v| v * self.scale);
+                }
+                changed |= layer.set_paint(base + offset, FlatPaint { radii, ..p });
+            }
             // 交接途中裁在自己那一段里（不裁在自己的框里），抽屉途中再裁在窗口里
             if flight.is_some() || window.is_some() {
                 let mut span = flight.unwrap_or([-FAR, -FAR, FAR, FAR]);
                 if let Some((top, tall)) = window {
                     let top = layer.shift(&n)[1] + host.rect[1] + top;
-                    (span[1], span[3]) = (span[1].max(top), span[3].min(top + tall));
+                    // 抽屉快展开时逐渐放开投影的范围，收回时反过来。落定后去掉裁切时，投影已经完整露出。
+                    let open = near((full - tall).max(0.0) / (3.0 * self.scale));
+                    let reach = (1..len.saturating_sub(1)).map(|offset| layer.paints[(base + offset) as usize]).filter(|p| p.fill[3] > 0.0).map(|p| {
+                        let [_, dy, sigma, spread] = p.fill2;
+                        3.0 * sigma.hypot(1.0 / 12.0_f32.sqrt()) + dy.abs() + spread.max(0.0) + 1.0
+                    }).fold(0.0, f32::max);
+                    let pad = open * reach;
+                    (span[1], span[3]) = (span[1].max(top - pad), span[3].min(top + tall + pad));
                 }
                 let outer = if flight.is_some() { self.open_clip(i) } else { clip };
-                n.clip = self.bar_cut(&mut layer, at as u32, span, outer) as f32;
+                n.clip = self.bar_cut_into(&mut layer, &mut bar.cut, span, outer) as f32;
             }
             let span = self.s.span[at];
             layer.set_node(at as u32, n, span);
-            let (base, len) = self.s.own[at];
-            let mut changed = false;
-            for e in base..(base + len.max(1) - 1) {
-                let radii = [radius.max(0.0).min(rect[2].min(rect[3]) * 0.5); 4];
-                let p = layer.paints[e as usize];
-                changed |= layer.set_paint(e, FlatPaint { radii, ..p });
-            }
             if changed {
                 layer.touch(at as u32, span);
             }
+            self.bars.insert(at as u32, bar);
         }
     }
 
     /// 交接途中的条（槽 at）的裁切区：span（屏幕上的 x0, y0, x1, y1），再裁在外面的裁切区 outer 里。头一次要时才占一条
-    fn bar_cut(&mut self, layer: &mut FlatLayer, at: u32, span: [f32; 4], outer: u32) -> u32 {
-        let mut cut = self.bars.get(&at).map_or(0, |b| b.cut);
+    fn bar_cut_into(&mut self, layer: &mut FlatLayer, bar_cut: &mut u32, span: [f32; 4], outer: u32) -> u32 {
+        let mut cut = *bar_cut;
         if cut == 0 {
             cut = self.record(layer);
-            if let Some(b) = self.bars.get_mut(&at) {
-                b.cut = cut;
-            }
+            *bar_cut = cut;
         }
         let mut c = FlatClip { rect: span, edge: [0.0; 4] };
         if outer != 0 {
@@ -769,11 +888,7 @@ impl<A: 'static> Engine<A> {
 
     /// 外面最近的有亮条、灰条的一栏
     fn panel_of(&self, c: usize) -> usize {
-        let mut p = self.cur.parent[c];
-        while p != u32::MAX && !self.bar_rows.iter().any(|&b| self.cur.parent[b as usize] == p) {
-            p = self.cur.parent[p as usize];
-        }
-        p as usize
+        self.owner[c] as usize
     }
 
     /// 停在 pos（行）的条跟着所在的行挪开多少、多透明：行与行之间按远近分摊

@@ -26,13 +26,13 @@ impl RiseText {
         let scale_factor = pane.scale_factor();
         let now = self.time.unwrap_or_else(wall_seconds);
 
-        let measured = req.take(width);
 
+        let measured = req.take(width);
         let key = LayoutKey {
             font: self.font.clone(),
             font_size: self.font_size,
             line_height: self.line_height,
-            width: Px((width.as_f32() / WRAP_EPS).round() * WRAP_EPS),
+            width: if self.nowrap { Px(0.0) } else { Px((width.as_f32() / WRAP_EPS).round() * WRAP_EPS) },
             shape_cfg: (config.stagger_mode, config.max_slots),
             runs_sig: self.runs_sig(),
             color: self.color,
@@ -54,7 +54,7 @@ impl RiseText {
             return pre;
         }
 
-        let lines = measured.unwrap_or_else(|| self.shape_lines(pane, width));
+        let lines = measured.map(MeasuredLines::into_lines).unwrap_or_else(|| self.shape_lines(pane, width));
         let fs = self.font_size.as_f32();
         let style = Style::shared(config, fs, scale_factor);
         let tints = match &self.rich {

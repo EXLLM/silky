@@ -164,5 +164,5 @@ impl LineCache {
     }
 }
 
-/// 没人拿着的行的占用上限（约 12 MB，够放几十万字）
-pub(super) const LINE_KEEP_COST: usize = 1 << 19;
+/// 没人拿着的行的占用上限（约 3 MB，够放十几万字）
+pub(super) const LINE_KEEP_COST: usize = 1 << 17;

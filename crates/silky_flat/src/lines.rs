@@ -26,32 +26,46 @@ const IME_HOLD: f64 = 0.8;
 pub(crate) struct Para {
     pub lines: Vec<TextBlock>,
     pub lh: Px,
+    starts: SmallVec<[(usize, Px); 1]>,
+    size: Size<Px>,
+    soft_wrapped: bool,
 }
 
 impl Para {
-    /// 字节位置在哪，y 为那一行的顶
-    pub fn at(&self, index: usize) -> Point<f32> {
-        let len = (self.lines.iter().map(|l| l.len() + 1).sum::<usize>()).saturating_sub(1);
-        self.place(index.min(len)).unwrap_or_default()
+    pub(crate) fn new(lines: Vec<TextBlock>, lh: Px) -> Self {
+        let mut starts = SmallVec::with_capacity(lines.len());
+        let mut size = Size::new(Px(0.0), Px(0.0));
+        let mut byte = 0;
+        let mut soft_wrapped = false;
+        for line in &lines {
+            starts.push((byte, size.height));
+            let s = line.size(lh);
+            size.width = size.width.max(s.width);
+            size.height += s.height;
+            byte += line.len() + 1;
+            soft_wrapped |= line.rows.len() > 1;
+        }
+        Self { lines, lh, starts, size, soft_wrapped }
     }
 
-    /// 各段原文行：从第几个字节起、顶边多高
-    fn each(&self) -> impl Iterator<Item = (usize, Px, &TextBlock)> {
-        let (mut start, mut y) = (0, Px(0.0));
-        self.lines.iter().map(move |l| {
-            let at = (start, y, l);
-            start += l.len() + 1;
-            y += l.size(self.lh).height;
-            at
-        })
+    fn line_at(&self, index: usize) -> Option<(usize, Px, &TextBlock)> {
+        let k = self.starts.partition_point(|&(s, _)| s <= index).checked_sub(1)?;
+        let (s, y) = self.starts[k];
+        Some((s, y, &self.lines[k]))
+    }
+
+    pub fn at(&self, index: usize) -> Point<f32> {
+        let Some((s, y, l)) = self.line_at(index) else { return Point::default() };
+        l.point_at((index - s).min(l.len()), self.lh)
+            .map(|p| Point::new(p.x.0, (y + p.y).0)).unwrap_or_default()
     }
 
     pub fn height(&self) -> f32 {
-        self.lines.iter().map(|l| l.size(self.lh).height.0).sum()
+        self.size.height.0
     }
 
     pub fn rtl_at(&self, index: usize) -> bool {
-        self.each().find(|(s, _, l)| index >= *s && index <= s + l.len()).is_some_and(|(s, _, l)| l.is_rtl_at(index - s))
+        self.line_at(index).is_some_and(|(s, _, l)| index - s <= l.len() && l.is_rtl_at(index - s))
     }
 
     /// 字节区间按行拆成矩形：首行从起点到右缘，中间整行，末行从行首到终点
@@ -81,15 +95,15 @@ impl Rows for Para {
     }
 
     fn place(&self, index: usize) -> Option<Point<f32>> {
-        let (s, y, l) = self.each().find(|(s, _, l)| index >= *s && index <= s + l.len())?;
+        let (s, y, l) = self.line_at(index).filter(|(s, _, l)| index - *s <= l.len())?;
         let p = l.point_at(index - s, self.lh)?;
         Some(Point::new(p.x.0, (y + p.y).0))
     }
 
     fn index(&self, p: Point<f32>) -> usize {
-        let n = self.lines.len();
-        let hit = self.each().enumerate().find(|(i, (_, y, l))| Px(p.y) < *y + l.size(self.lh).height || i + 1 == n);
-        let Some((_, (s, y, l))) = hit else { return 0 };
+        let k = self.starts.partition_point(|&(_, y)| y.0 <= p.y).saturating_sub(1);
+        let Some(&(s, y)) = self.starts.get(k) else { return 0 };
+        let l = &self.lines[k];
         s + l.hit(Point::new(Px(p.x), Px(p.y) - y), self.lh).byte
     }
 }
@@ -251,11 +265,16 @@ impl Show {
         }
         let mut rise = self.letters(color, settle, now).select_tint(tint);
         let frame = Rect::new(o, Size::new(Px(width), d.bounds.height.max(lh)));
-        let mut placed = rise.place(frame, pane);
+        let mut gauge = if hint_on {
+            crate::rise::Gauge::default()
+        } else {
+            crate::rise::Gauge::with_lines(Some(Px(width)), para.size, para.soft_wrapped, para.clone())
+        };
+        let mut placed = rise.place_gauged(frame, None, &mut gauge, pane);
 
         // 光标画在打字动画此刻的位置：贴着正在滑入的字一起前进，而不是先一步跳到终点。滚动跟随、候选框仍用逻辑位置
         let at = para.at(self.cursor);
-        let vis = self.follow(&para, now).map(|(p0, x)| Point::new(x.clamp(0.0, p0.x.max(0.0)), p0.y));
+        let vis = self.follow(now).map(|(p0, x)| Point::new(x.clamp(0.0, p0.x.max(0.0)), p0.y));
         // 删除：光标贴着正往回退的字的右缘，与它一同退到删除处。跨行时先留在还没退完的那一行上
         let vis = match self.trail_exit.then(|| self.rise.exit_tip(self.cursor, now, fs)).flatten() {
             Some((dx, dy)) => Point::new(at.x + dx.0, vis.unwrap_or(at).y + dy.0),

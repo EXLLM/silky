@@ -270,7 +270,29 @@ impl GlassDraw {
     }
 }
 
+/// 同一设备按需缓存两种几何管线。编译时选定分支，避免常用的小批次承担 8 块的数组开销。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldMode {
+    Small,
+    Many,
+}
+
+impl FieldMode {
+    fn for_count(count: usize) -> Self {
+        if count <= 3 { Self::Small } else { Self::Many }
+    }
+
+    fn options(self) -> wgpu::PipelineCompilationOptions<'static> {
+        let constants: &'static [(&str, f64)] = match self {
+            Self::Small => &[],
+            Self::Many => &[("MANY", 1.0)],
+        };
+        wgpu::PipelineCompilationOptions { constants, ..Default::default() }
+    }
+}
+
 struct Pipeline {
+    mode: FieldMode,
     device: Arc<wgpu::Device>,
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
@@ -348,6 +370,7 @@ fn light_key(u: &Uniform, size: [u32; 2], format: wgpu::TextureFormat) -> u64 {
     h.finish()
 }
 
+static GLASS_FIELD: Wgsl = wgsl!("src/gpu/glass_field.wgsl");
 static SHADER: Wgsl = wgsl!("src/gpu/glass.wgsl");
 /// 透射那一支：普通液态原样（偏振液态接 glass_polar.wgsl，见 glass_polar.rs）
 static GLASS_PLAIN: Wgsl = wgsl!("src/gpu/glass_plain.wgsl");
@@ -366,23 +389,23 @@ fn trim_groups() {
     }
 }
 
-/// 各设备、各目标格式各建一份；设备换了（显卡重置）的旧条目随之丢掉。glass.wgsl 改了（热重载）整份重建，光照图跟着重算
-fn pipeline(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat) -> Arc<Pipeline> {
+/// 各设备、各目标格式和几何模式各建一份；设备换了（显卡重置）的旧条目随之丢掉。glass.wgsl 改了（热重载）整份重建，光照图跟着重算
+fn pipeline(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat, mode: FieldMode) -> Arc<Pipeline> {
     on_idle_trim(trim_groups);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.retain(|p| Arc::ptr_eq(&p.device, device));
-    if let Some(p) = cache.iter_mut().find(|p| p.format == format) {
-        p.refresh(device, || Arc::new(Pipeline::new(device, format)));
+    if let Some(p) = cache.iter_mut().find(|p| p.format == format && p.mode == mode) {
+        p.refresh(device, || Arc::new(Pipeline::new(device, format, mode)));
         return Arc::clone(p);
     }
-    let p = Hot::new(device, || Arc::new(Pipeline::new(device, format)));
+    let p = Hot::new(device, || Arc::new(Pipeline::new(device, format, mode)));
     let shared = Arc::clone(&p);
     cache.push(p);
     shared
 }
 
 pub(super) fn warm_up(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat) {
-    pipeline(device, format);
+    pipeline(device, format, FieldMode::Small);
 }
 
 /// 液态玻璃那一遍的绑定：参数、背景拷贝、采样器、水面、光谱表、光照图（偏振液态在后面再接三张，见 glass_polar.rs）
@@ -448,7 +471,7 @@ fn glass_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
 }
 
 /// 液态玻璃那一遍的一条管线（blend 为 None 时着色器自己盖到拷贝上，见 glass.wgsl 的 over_backdrop）
-fn glass_pipeline(device: &wgpu::Device, label: &str, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
+fn glass_pipeline(device: &wgpu::Device, label: &str, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, mode: FieldMode) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
@@ -457,7 +480,7 @@ fn glass_pipeline(device: &wgpu::Device, label: &str, layout: &wgpu::PipelineLay
             module,
             entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-            compilation_options: Default::default(),
+            compilation_options: mode.options(),
         }),
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
         depth_stencil: None,
@@ -468,7 +491,7 @@ fn glass_pipeline(device: &wgpu::Device, label: &str, layout: &wgpu::PipelineLay
 }
 
 impl Pipeline {
-    fn new(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &Arc<wgpu::Device>, format: wgpu::TextureFormat, mode: FieldMode) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("glass_layout"), entries: &glass_entries() });
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glass_light_layout"),
@@ -506,7 +529,7 @@ impl Pipeline {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let module = join(&[&SHADER, &GLASS_PLAIN]).module(device, "glass_shader");
+        let module = join(&[&SHADER, &GLASS_FIELD, &GLASS_PLAIN]).module(device, "glass_shader");
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glass_pipeline_layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -517,7 +540,7 @@ impl Pipeline {
             bind_group_layouts: &[Some(&light_layout)],
             immediate_size: 0,
         });
-        let make = |label: &str, blend| glass_pipeline(device, label, &pipeline_layout, &module, format, blend);
+        let make = |label: &str, blend| glass_pipeline(device, label, &pipeline_layout, &module, format, blend, mode);
         let pipeline = make("glass", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let polar_pipeline = make("glass_sky_polar", None);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -529,6 +552,7 @@ impl Pipeline {
             ..Default::default()
         });
         Self {
+            mode,
             device: device.clone(),
             format,
             layout,
@@ -551,7 +575,7 @@ impl Pipeline {
     }
 
     fn polar_pipes(&self) -> &glass_polar::PolarPipes {
-        self.polar_pipes.get_or_init(|| glass_polar::PolarPipes::new(&self.device, self.format))
+        self.polar_pipes.get_or_init(|| glass_polar::PolarPipes::new(&self.device, self.format, self.mode))
     }
 
     /// 液态玻璃那一遍的六个绑定（views 为画面、水面、光照图）
@@ -581,7 +605,7 @@ impl Pipeline {
                 module: &self.light_module,
                 entry_point: Some("fs_light"),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
+                compilation_options: self.mode.options(),
             }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
@@ -788,7 +812,7 @@ impl CustomDraw for GlassDraw {
             u.pol_map = m.place;
             u.pol_sky = if sky_polar { optic::sky_place(sky.as_ref()) } else { [0.0; 4] };
         }
-        let p = pipeline(cx.device, cx.info.target_format);
+        let p = pipeline(cx.device, cx.info.target_format, FieldMode::for_count(self.shapes.len()));
         p.write_spectrum(cx.queue);
         // 光照图：盖住整个绘制范围，两个逻辑像素一格（太大的玻璃放大纹素）
         let light = (caustics > 0.001 && s.thickness > 0.0).then(|| {

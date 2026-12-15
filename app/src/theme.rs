@@ -70,8 +70,8 @@ impl Theme {
             head: hex_rgb(0x64748b).into(),
             user_fg: hex_rgb(0xffffff).into(),
             bot_fg: hex_rgb(0x0f172a).into(),
-            input_bg: hex_rgb(0xffffff).into(),
-            input_bd: hex_rgb(0xcfd8e3).into(),
+            input_bg: hex_rgb(0xe9edf2).into(),
+            input_bd: hex_rgb(0xd4dae2).into(),
             text: hex_rgb(0x0f172a).into(),
             accent: blue,
             selection: hsl(221.0 / 360.0, 0.83, 0.53, 0.30),
@@ -105,8 +105,8 @@ impl Theme {
             head: hex_rgb(0x94a3b8).into(),
             user_fg: hex_rgb(0xffffff).into(),
             bot_fg: hex_rgb(0xe2e8f0).into(),
-            input_bg: panel,
-            input_bd: hex_rgb(0x343a46).into(),
+            input_bg: hex_rgb(0x20242b).into(),
+            input_bd: hex_rgb(0x363b44).into(),
             text: hex_rgb(0xe2e8f0).into(),
             accent: blue,
             selection: hsl(217.0 / 360.0, 0.91, 0.60, 0.35),
@@ -213,14 +213,17 @@ fn themed(p: &PageSettings, dark: bool) -> Theme {
     let tint = if dark { 0.12 } else { 0.08 };
     let keep = |v: BoxStyle, dv: BoxStyle| !p.unified_accent && v != dv;
     let (line, hover, accent, text, panel) = (c.line.color(), c.hover.color(), c.accent.color(), c.text.color(), c.panel.color());
+    // 浅色设置有自己的默认分隔线，与早期配置的调色板默认值不同。
+    let default_line = c.line == dc.line || (!dark && c.line == PageSettings::default().colors.line);
     Theme {
         bg: c.bg.color(),
         panel,
         line,
         head: c.head.color(),
         bot_fg: text,
-        input_bg: panel,
-        input_bd: if c.line == dc.line { d.input_bd } else { line },
+        // 默认输入框与页面、面板拉开色差；改过面板色时输入框仍跟着它。
+        input_bg: if c.panel == dc.panel { d.input_bg } else { panel },
+        input_bd: if default_line { d.input_bd } else { line },
         text,
         accent,
         selection: Hsl { a: d.selection.a, ..accent },
@@ -293,7 +296,7 @@ thread_local! {
     /// 页面自定义。用到的地方散落在各面板里，根视图逐帧同步到这里，不逐个传
     static LOOK: Cell<PageSettings> = Cell::new(PageSettings::default());
     /// 按页面自定义的配色算好的主题，各视图 render 开头取一份
-    static THEME: Cell<Theme> = Cell::new(Theme::default());
+    static THEME: Cell<Theme> = Cell::new(themed(&PageSettings::default(), false));
     /// 玻璃的设置。设置输入框这类没有 store 可读的地方从这里取，根视图逐帧同步
     static GLASS: Cell<GlassSettings> = Cell::new(GlassSettings::default());
 }
@@ -453,6 +456,36 @@ pub(crate) fn caret_color(theme: &Theme, glow: f32, fade: f32) -> Hsl {
 mod tests {
     use super::*;
 
+    #[test]
+    fn default_light_palette_is_applied_on_startup_and_after_switching() {
+        let p = PageSettings::default();
+        let check_light = || {
+            let t = current_theme();
+            assert_eq!(t.bg, p.colors.bg.color());
+            assert_eq!(t.input_bg, Theme::light().input_bg);
+            assert_eq!(t.input_bd, Theme::light().input_bd);
+            assert_ne!(t.input_bg, t.bg);
+            assert_ne!(t.input_bg, t.panel);
+        };
+        set_look(p, false);
+        check_light();
+        set_look(p, true);
+        assert_eq!(current_theme().input_bg, Theme::dark().input_bg);
+        assert_ne!(current_theme().input_bg, current_theme().bg);
+        set_look(p, false);
+        check_light();
+    }
+
+    #[test]
+    fn input_fill_respects_custom_panel_colours() {
+        let mut p = PageSettings::default();
+        for dark in [false, true] {
+            let panel = BoxStyle::of(hex_rgb(0x8da7c2).into());
+            p.palette_mut(dark).panel = panel;
+            assert_eq!(themed(&p, dark).input_bg, panel.color());
+        }
+    }
+
     /// 默认的两种对话框：配色与原来完全一样
     #[test]
     fn default_boxes_keep_original_text_colours() {
@@ -468,7 +501,7 @@ mod tests {
         let t = themed(&PageSettings::default(), true);
         let d = crate::data::store::Settings::default();
         assert!(t.dark);
-        assert_eq!((t.bg, t.text, t.input_bd, t.bar), (Theme::dark().bg, Theme::dark().text, Theme::dark().input_bd, Theme::dark().bar));
+        assert_eq!((t.bg, t.text, t.input_bg, t.input_bd, t.bar), (Theme::dark().bg, Theme::dark().text, Theme::dark().input_bg, Theme::dark().input_bd, Theme::dark().bar));
         assert_eq!(t.ink_on(d.bubble(true, true).color()), (t.text, 1.0));
         assert_eq!(t.ink_on(d.bubble(false, true).color()).1, 1.0);
         // 浅色的框：深色的字，Markdown 的次要颜色换成浅色外观的

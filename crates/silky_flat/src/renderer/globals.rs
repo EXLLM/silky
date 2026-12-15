@@ -70,8 +70,9 @@ pub(super) fn page_texture(device: &wgpu::Device, size: u32, format: wgpu::Textu
 pub(super) struct ImageTex {
     pub(super) view: wgpu::TextureView,
     pub(super) group: wgpu::BindGroup,
-    pub(super) size: [u32; 2],
     pub(super) last_used: Instant,
+    pub(super) frame: u64,
+    pub(super) released: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 两件事同时做，都做完才返回。各条管线互不相干：驱动的磁盘缓存里没有时（着色器改过、驱动刚更新）一条要几十毫秒。

@@ -518,3 +518,18 @@ fn code_at_finds_the_code_leaf_in_nested_blocks() {
         ]
     );
 }
+
+#[test]
+fn live_cache_reuses_closed_parts_and_handles_rewrites() {
+    let mut cache = LiveCache::default();
+    let src = "<think>先想 **一下**</think>\n\n答案";
+    assert_eq!(parse_live_with(src, &mut cache), parse_live(src));
+    let first = cache.parts[0].0.as_ptr();
+    let longer = format!("{src}继续");
+    assert_eq!(parse_live_with(&longer, &mut cache), parse_live(&longer));
+    assert_eq!(cache.parts[0].0.as_ptr(), first);
+    for text in ["<think>另一段</think>\n\n新答案", "普通正文", src, "<think>半截"] {
+        assert_eq!(parse_live_with(text, &mut cache), parse_live(text));
+    }
+    assert!(cache.parts.is_empty());
+}

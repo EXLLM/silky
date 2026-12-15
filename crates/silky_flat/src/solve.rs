@@ -14,6 +14,103 @@ use crate::slots::Slots;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct RowIx(pub u32);
 
+/// 随槽复用。写表时仅布局脏的行自底向上重编，视口、动画高度不在计划里。
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) struct Plan {
+    kind: Kind,
+    measured: bool,
+    positioned: bool,
+    percent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Kind {
+    #[default]
+    General,
+    FixedRow,
+    EqualRow,
+    MixedRow,
+    Column,
+    Stack,
+}
+
+impl Plan {
+    pub(crate) fn compile(rows: &[Row], slots: &[u32], plans: &[Self], i: usize) -> Self {
+        let r = &rows[i];
+        let mut plan = Self { measured: r.text != 0, percent: has_any_percent(&r.style().l), ..Self::default() };
+        if r.len == 1 {
+            return plan;
+        }
+        let l = &r.style().l;
+        let first = &rows[i + 1];
+        let simple = l.display == Display::Flex
+            && l.wrap == FlexWrap::NoWrap && l.align_items.unwrap_or(AlignItems::Stretch) == AlignItems::Stretch
+            && l.justify.unwrap_or(JustifyContent::Start) == JustifyContent::Start;
+        let row = simple && l.direction == FlexDirection::Row;
+        let mut uniform = row;
+        let mut column = simple && l.direction == FlexDirection::Column && l.gap.height >= 0.0 && l.gap.height.is_finite();
+        let mut last_style = None;
+        let mut stack = column && i == 0 && l.size.height == AUTO
+            && *l == (Layout { display: Display::Flex, direction: FlexDirection::Column, size: l.size, gap: l.gap, ..Layout::BASE });
+        let mut j = i + 1;
+        while j < i + r.len as usize {
+            let child = &rows[j];
+            let cs = &child.style().l;
+            let cplan = &plans[slots[j] as usize];
+            plan.measured |= cplan.measured;
+            plan.percent |= cplan.percent;
+            plan.positioned |= cs.position == Position::Absolute || cs.inset != Layout::BASE.inset;
+            uniform &= child.len == 1 && child.style == first.style;
+            if column && last_style != Some(child.style) {
+                let block = cs.size.width == AUTO && *cs == (Layout { size: cs.size, ..Layout::BASE });
+                stack &= block;
+                column = block || (cs.size.width == AUTO && *cs == (Layout {
+                    size: cs.size, display: cs.display, direction: cs.direction, ..Layout::BASE
+                }));
+                last_style = Some(child.style);
+            }
+            j += child.len as usize;
+        }
+        if column {
+            plan.kind = if stack && !plan.measured { Kind::Stack } else { Kind::Column };
+        } else if row {
+            if uniform && !plan.measured {
+                plan.kind = Self::row_kind(&first.style().l);
+            } else if rows[i + 1..i + r.len as usize].iter().all(|child| {
+                child.len == 1 && Self::row_kind(&child.style().l) != Kind::General
+            }) {
+                plan.kind = Kind::MixedRow;
+            }
+        }
+        plan
+    }
+
+    fn row_kind(child: &Layout) -> Kind {
+        if let Extent::Px(Px(w)) = child.size.width {
+            if w.is_finite() && w >= 0.0 && child.size.height == AUTO
+                && *child == (Layout { size: child.size, shrink: 0.0, ..Layout::BASE }) {
+                return Kind::FixedRow;
+            }
+        }
+        let flexible = match child.basis {
+            Extent::Px(Px(b)) => b.is_finite() && b >= 0.0,
+            Extent::Ratio(f) => f == 0.0,
+            Extent::Auto => false,
+        };
+        if flexible && *child == (Layout {
+            basis: child.basis, grow: 1.0, min_size: Size::new(ZERO, AUTO), ..Layout::BASE
+        }) {
+            Kind::EqualRow
+        } else {
+            Kind::General
+        }
+    }
+
+    pub(crate) fn stack(self) -> bool {
+        self.kind == Kind::Stack
+    }
+}
+
 /// 排版要用的那部分样式
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Layout {
@@ -115,6 +212,18 @@ pub(crate) fn has_percent(s: &Layout) -> bool {
     frac(s.min_size.width) || frac(s.min_size.height) || frac(s.max_size.width) || frac(s.max_size.height)
 }
 
+fn has_any_percent(s: &Layout) -> bool {
+    let frac = |l: Extent| matches!(l, Extent::Ratio(_));
+    has_percent(s)
+        || frac(s.size.width)
+        || frac(s.size.height)
+        || frac(s.basis)
+        || frac(s.margin.left)
+        || frac(s.margin.right)
+        || frac(s.margin.top)
+        || frac(s.margin.bottom)
+}
+
 /// 子节点布局时的输入
 #[derive(Clone, Copy)]
 pub(crate) struct Inputs {
@@ -208,6 +317,14 @@ impl Axes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FlexState {
+    Active,
+    Frozen,
+    HitMin,
+    HitMax,
+}
+
 pub(crate) struct Item {
     pub(crate) id: RowIx,
     pub(crate) margin: Insets<f32>,
@@ -224,7 +341,7 @@ pub(crate) struct Item {
     /// 自动最小尺寸是否还没求（只在需要收缩时求）
     pub(crate) min_auto: bool,
     pub(crate) target: f32,
-    pub(crate) frozen: bool,
+    state: FlexState,
     pub(crate) cross: f32,
     pub(crate) min_cross: Option<f32>,
     pub(crate) max_cross: Option<f32>,
@@ -236,6 +353,7 @@ pub(crate) struct Item {
     pub(crate) align: AlignItems,
     pub(crate) grow: f32,
     pub(crate) shrink: f32,
+    measured: Option<Size<f32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +409,13 @@ pub(crate) struct Solver<'a> {
     pub column_wrap: bool,
     pub item_pool: &'a mut Vec<Vec<Item>>,
     pub computed: &'a mut u64,
+    pub original: Option<OriginalRects<'a>>,
+}
+
+/// 只在第二遍排版时记录位置和高度。一个槽可能写多次，只留第一次写之前的值。
+pub(crate) struct OriginalRects<'a> {
+    pub recorded: &'a mut [bool],
+    pub entries: &'a mut Vec<(u32, [f32; 3])>,
 }
 
 fn is_row(d: FlexDirection) -> bool {
@@ -372,11 +497,33 @@ impl<'a> Solver<'a> {
 
     fn set_rel(&mut self, id: RowIx, origin: Point<f32>, s: Size<f32>) {
         let at = self.at(id);
+        self.record_original(at);
+        // Flex 叶子直接写尺寸，切回块布局时也可能命中更早的 perform 缓存。
+        // 无论走哪条路径，尺寸变化都要让 settle 更新，即使原点没动。
+        if self.s.rel[at].size() != s {
+            self.s.touched[at] = true;
+        }
         self.s.rel[at] = Rect::new(origin, s);
+    }
+
+    #[inline]
+    fn record_original(&mut self, at: usize) {
+        if let Some(log) = &mut self.original {
+            if !log.recorded[at] {
+                log.recorded[at] = true;
+                let r = self.s.rel[at];
+                log.entries.push((at as u32, [r.x, r.y, r.height]));
+            }
+        }
     }
 
     fn compute(&mut self, id: RowIx, inp: Inputs) -> Size<f32> {
         let at = self.at(id);
+        if inp.perform {
+            if let Some((_, s)) = self.s.perf[at].as_ref().filter(|(was, _)| Performed::of(was) == Performed::of(&inp) && was.basis_of == inp.basis_of) {
+                return *s;
+            }
+        }
         let style = self.style(id);
         let parent = if has_percent(style) { [inp.parent.width.map(f32::to_bits), inp.parent.height.map(f32::to_bits)] } else { [None; 2] };
         let key = CacheKey {
@@ -392,11 +539,7 @@ impl<'a> Solver<'a> {
                 lo != Extent::Auto || hi != Extent::Auto
             }),
         };
-        if inp.perform {
-            if let Some((_, s)) = self.s.perf[at].as_ref().filter(|(was, _)| Performed::of(was) == Performed::of(&inp) && was.basis_of == inp.basis_of) {
-                return *s;
-            }
-        } else if let Some((_, s)) = self.s.cache[at].iter().find(|(k, _)| *k == key) {
+        if !inp.perform && let Some((_, s)) = self.s.cache[at].iter().find(|(k, _)| *k == key) {
             return *s;
         }
         *self.computed += 1;
@@ -498,7 +641,7 @@ impl<'a> Solver<'a> {
             }
         }
         let s = Size::new(w, h);
-        if inp.perform && !has_measure {
+        if inp.perform && !has_measure && self.s.plan[self.at(id)].positioned {
             self.place_positioned(id, s, padding, border, display == Display::Flex, flex_style);
         }
         s
@@ -539,7 +682,183 @@ impl<'a> Solver<'a> {
         Size::new(c.content_known.width.unwrap_or(max_w), c.content_known.height.unwrap_or(y))
     }
 
+    /// 已验证整行是同布局的空叶子。保留通用路径的浮点累加顺序和冻结阈值。
+    fn uniform_row(&mut self, id: RowIx, c: Container, plan: Kind, width: f32, height: f32) -> Option<Size<f32>> {
+        let start = id.0 as usize + 1;
+        let end = id.0 as usize + self.rows[start - 1].len as usize;
+        // 动画可单独改变任一项的高度，不重编计划。
+        if self.slot[start..end].iter().any(|&at| !self.s.height[at as usize].is_nan()) {
+            return None;
+        }
+        if c.perform {
+            let l = &self.rows[start].style().l;
+            let n = end - start;
+            let gap = c.st.gap.width;
+            let w = if plan == Kind::FixedRow {
+                res(l.size.width, None)?
+            } else {
+                let basis = res(l.basis, Some(width))?;
+                let sum: f32 = (0..n).map(|_| basis).sum();
+                let free = width - (sum + gap * (n - 1) as f32);
+                if free.abs() < 0.01 || basis == 0.0 && free < 0.0 {
+                    basis
+                } else if free > 0.0 {
+                    basis + free / n as f32
+                } else {
+                    (basis + free * (basis / sum)).max(0.0)
+                }
+            };
+            let mut x = 0.0;
+            for j in start..end {
+                if j != start {
+                    x += gap;
+                }
+                self.set_rel(RowIx(j as u32), Point::new(c.origin.x + x, c.origin.y), Size::new(w, height));
+                x += w;
+            }
+        }
+        Some(Size::new(width, height))
+    }
+
+    /// 固定项和等权伸缩项混排。先按原序求总基准，再直接摆放。
+    /// 所有可伸缩项的下限都是 0，收缩时按基准成比例分摊。
+    fn mixed_row(&mut self, id: RowIx, c: Container, width: f32, height: f32) -> Option<Size<f32>> {
+        let children = self.children(id);
+        let measured = self.s.plan[self.at(id)].measured;
+        if !c.perform && !measured {
+            return Some(Size::new(width, height));
+        }
+        let mut sum = 0.0;
+        let mut scaled = 0.0;
+        let mut flex = 0.0;
+        let mut n = 0usize;
+        for ch in children {
+            if !self.s.height[self.at(ch)].is_nan() {
+                return None;
+            }
+            let l = self.style(ch);
+            let basis = if l.grow == 0.0 {
+                res(l.size.width, None)?
+            } else {
+                let b = res(l.basis, Some(width))?;
+                scaled += b;
+                flex += 1.0;
+                b
+            };
+            sum += basis;
+            n += 1;
+        }
+        let gap = c.st.gap.width;
+        let free = width - (sum + gap * (n - 1) as f32);
+        if !free.is_finite() || (flex > 1.0 && free < -scaled) {
+            return None;
+        }
+        let mut x = 0.0;
+        for (k, ch) in children.enumerate() {
+            let l = self.style(ch);
+            let w = if l.grow == 0.0 {
+                res(l.size.width, None)?
+            } else {
+                let b = res(l.basis, Some(width))?;
+                if free.abs() < 0.01 {
+                    b
+                } else if free > 0.0 {
+                    b + free / flex
+                } else if scaled > 0.0 {
+                    (b + free * (b / scaled)).max(0.0)
+                } else {
+                    b
+                }
+            };
+            if measured && self.rows[ch.0 as usize].text != 0 {
+                self.compute(ch, Inputs {
+                    known: Size::new(Some(w), None), parent: c.content_known,
+                    avail: Size::new(Room::Exact(Px(w)), Room::Exact(Px(height))), perform: false, basis_of: None,
+                });
+            }
+            if c.perform {
+                if k != 0 {
+                    x += gap;
+                }
+                self.place_sized(ch, c.content_known, Point::new(c.origin.x + x, c.origin.y), Size::new(w, height));
+                x += w;
+            }
+        }
+        Some(Size::new(width, height))
+    }
+
+    /// 已知宽度、自然高度，子项无外边距且沿交叉轴拉伸。主轴没有剩余空间要分。
+    fn natural_column(&mut self, id: RowIx, c: Container, width: f32) -> Size<f32> {
+        let gap = c.st.gap.height;
+        let mut y = 0.0;
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for ch in self.children(id) {
+            let (held, min) = self.held(ch);
+            let height = held.or_else(|| res(self.style(ch).size.height, None));
+            let h = if let Some(h) = height {
+                let h = h.max(min.unwrap_or(0.0)).max(0.0);
+                if self.s.plan[self.at(ch)].measured {
+                    self.compute(ch, Inputs {
+                        known: Size::new(None, Some(h)), parent: c.content_known,
+                        avail: Size::new(Room::Exact(Px(width)), Room::Exact(Px(h))), perform: false, basis_of: None,
+                    });
+                }
+                h
+            } else {
+                let s = self.compute(ch, Inputs {
+                    known: Size::new(Some(width), None), parent: c.content_known,
+                    avail: Size::new(Room::Exact(Px(width)), c.content_avail.height), perform: false, basis_of: Some(false),
+                });
+                s.height.max(min.unwrap_or(0.0)).max(0.0)
+            };
+            if c.perform {
+                if n != 0 {
+                    y += gap;
+                }
+                self.place_sized(ch, c.content_known, Point::new(c.origin.x, c.origin.y + y), Size::new(width, h));
+                y += h;
+            }
+            sum += h;
+            n += 1;
+        }
+        Size::new(width, sum + gap * n.saturating_sub(1) as f32)
+    }
+
+    /// 两轴已按 min/max 和内边距夹紧，叶子没有后代要排。
+    #[inline]
+    fn place_sized(&mut self, id: RowIx, parent: Size<Option<f32>>, origin: Point<f32>, size: Size<f32>) {
+        let got = if self.rows[id.0 as usize].len == 1 {
+            size
+        } else {
+            self.compute(id, Inputs {
+                known: Size::new(Some(size.width), Some(size.height)), parent,
+                avail: size.map(|v| Room::Exact(Px(v))), perform: true, basis_of: None,
+            })
+        };
+        self.set_rel(id, origin, got);
+    }
+
     fn flex(&mut self, id: RowIx, c: Container) -> Size<f32> {
+        let plan = self.s.plan[self.at(id)].kind;
+        if let Some(width) = c.content_known.width {
+            match (plan, c.content_known.height) {
+                (Kind::Column | Kind::Stack, None) if c.content_min.height.is_none() && c.content_max.height.is_none() => {
+                    return self.natural_column(id, c, width);
+                }
+                (Kind::FixedRow | Kind::EqualRow, Some(height)) => {
+                    if let Some(size) = self.uniform_row(id, c, plan, width, height) {
+                        return size;
+                    }
+                }
+                (Kind::MixedRow, Some(height)) => {
+                    if let Some(size) = self.mixed_row(id, c, width, height) {
+                        return size;
+                    }
+                }
+                _ => {}
+            }
+        }
         let st = c.st;
         let ax = Axes { row: is_row(st.direction) };
         let children = self.children(id);
@@ -558,13 +877,27 @@ impl<'a> Solver<'a> {
         items.clear();
         self.collect_items(&mut items, children, st, ax, parent, cw, inner_main, inner_cross, avail_main, avail_cross, align_default);
 
+        // 单行且交叉轴已定：无需分行、统计行高或再次拉伸。
+        if let (FlexWrap::NoWrap, Some(cross)) = (st.wrap, inner_cross) {
+            let line = 0..items.len();
+            let lines = std::slice::from_ref(&line);
+            let main = Self::container_main_size(&items, lines, c, st, ax, inner_main, avail_main, gap_main).unwrap_or(0.0);
+            self.resolve_flexible(&mut items, main, gap_main, ax, parent);
+            self.size_items_cross(&mut items, true, ax, parent, inner_cross, avail_cross);
+            if c.perform {
+                self.place_items(&items, lines, c, st, ax, parent, main, gap_main, gap_cross, &[cross]);
+            }
+            self.item_pool.push(items);
+            return ax.size(main, cross);
+        }
+
         // 2. 分行
         let lines = Self::split_lines(&items, st, inner_main, avail_main, gap_main, ax);
 
         // 3. 每行分配主轴空间
         let container_main = Self::container_main_size(&items, &lines, c, st, ax, inner_main, avail_main, gap_main);
         let main_size = container_main.unwrap_or(0.0);
-        for r in lines.clone() {
+        for r in &lines {
             self.resolve_flexible(&mut items[r.clone()], main_size, gap_main, ax, parent);
         }
 
@@ -616,6 +949,7 @@ impl<'a> Solver<'a> {
             // 竖排里不拉伸、高度按内容的项：先按内容定宽（不超过可用宽度），再按这个宽度量高度（CSS 先定行内尺寸再排块向）。
             // 否则宽度没定时，里面按百分比撑满的子项（表格的各行）按各列的基准挤着排、折出更多行，量出的高度比最后摆放时高。
             // 文字叶子不用：没给宽度时测量函数本来就按可用宽度折行
+            let mut pre_measured: Option<Size<f32>> = None;
             let cross_hint = cross_hint.or_else(|| {
                 if ax.row || basis_len.or(size_main).is_some() || self.rows[ch.0 as usize].text != 0 {
                     return None;
@@ -626,7 +960,11 @@ impl<'a> Solver<'a> {
                     Room::Exact(p) => s.width.min(p.0),
                     _ => s.width,
                 };
-                Some(clamp_opt(w, min_cross, max_cross))
+                let clamped = clamp_opt(w, min_cross, max_cross);
+                if (clamped - s.width).abs() < 1e-3 && !self.s.plan[self.at(ch)].percent {
+                    pre_measured = Some(s);
+                }
+                Some(clamped)
             });
             let pad = cs.padding;
             let (inset_main, inset_cross) = {
@@ -636,6 +974,7 @@ impl<'a> Solver<'a> {
             };
             // 量内容时交叉轴尺寸是否已经是最后拉伸成的那个（见第 4 步）
             let mut cross_measured = false;
+            let mut measured: Option<Size<f32>> = None;
             let basis = match basis_len.or(size_main) {
                 Some(b) => b,
                 None => {
@@ -643,19 +982,28 @@ impl<'a> Solver<'a> {
                     // 交叉轴上靠右的气泡也是靠这个贴着字）。CSS 按 max-content 量再收缩到行宽，折行的文字会撑满整行；
                     // 这里有意不同：后面的项紧跟在最宽那一行之后
                     cross_measured = stretch && cross_hint.is_some();
-                    let known = ax.size(None, cross_hint);
                     let basis_avail = match avail_main {
                         Room::Exact(p) => Room::Exact(Px((p.0 - m0 - m1).max(0.0))),
                         o => o,
                     };
-                    let avail = ax.size(
-                        basis_avail,
-                        match cross_hint {
-                            Some(v) => Room::Exact(Px(v)),
-                            None => avail_sub(avail_cross, c0 + c1),
-                        },
-                    );
-                    let s = self.compute(ch, Inputs { known, parent, avail, perform: false, basis_of: Some(ax.row) });
+                    let s = if let Some(s0) = pre_measured
+                        && min_main.is_none()
+                        && max_main.is_none()
+                        && (basis_avail == Room::Max || matches!(basis_avail, Room::Exact(p) if s0.height <= p.0))
+                    {
+                        s0
+                    } else {
+                        let known = ax.size(None, cross_hint);
+                        let avail = ax.size(
+                            basis_avail,
+                            match cross_hint {
+                                Some(v) => Room::Exact(Px(v)),
+                                None => avail_sub(avail_cross, c0 + c1),
+                            },
+                        );
+                        self.compute(ch, Inputs { known, parent, avail, perform: false, basis_of: Some(ax.row) })
+                    };
+                    measured = Some(s);
                     ax.main(s)
                 }
             }
@@ -683,7 +1031,7 @@ impl<'a> Solver<'a> {
                 max_main,
                 min_auto,
                 target: hypo,
-                frozen: false,
+                state: FlexState::Active,
                 cross: 0.0,
                 min_cross,
                 max_cross,
@@ -693,6 +1041,7 @@ impl<'a> Solver<'a> {
                 align: align_default,
                 grow,
                 shrink,
+                measured,
             });
         }
     }
@@ -775,31 +1124,43 @@ impl<'a> Solver<'a> {
 
     /// 4. 各项的交叉轴尺寸：竖排里拉伸的项已按宽度量过的不再量
     fn size_items_cross(&mut self, items: &mut [Item], single: bool, ax: Axes, parent: Size<Option<f32>>, inner_cross: Option<f32>, avail_cross: Room) {
-        // 竖排里拉伸的项：宽度就是容器的宽度，高度不影响折行，量基准尺寸时已经按这个宽度量过了，下面拉伸时又会覆盖。
-        // 不必再量一遍（文字的折行结果也不受影响：测量缓存里最后一次量的就是这个宽度）。横排不行：宽度要等分配完才定
-        let skip_stretched = !ax.row && single && inner_cross.is_some();
+        let fixed_line = inner_cross.filter(|_| single);
         for it in items {
-            if skip_stretched && it.stretch && it.cross_measured {
-                continue;
-            }
             let (c0, c1) = ax.cross_edges(it.margin);
+            let stretched = fixed_line.filter(|_| it.stretch).map(|lc| (lc - c0 - c1).max(0.0));
+            // 没有测量回调的子树可跳过试排。竖排若已按最终宽度量过也可跳过。
+            // 其余项保留测量以更新文字折行、嵌入内容和子树的状态。
+            if let Some(v) = stretched {
+                if (!ax.row && it.cross_measured) || !self.s.plan[self.at(it.id)].measured {
+                    it.cross = clamp_opt(v, it.min_cross, it.max_cross).max(it.inset_cross);
+                    continue;
+                }
+            }
             let size_cross = res(ax.cross(self.sizes(it.id)), ax.cross(parent));
             it.cross = match size_cross {
                 Some(v) => v,
                 None => {
-                    let known = ax.size(Some(it.target), None);
-                    let avail = ax.size(
-                        Room::Exact(Px(it.target)),
-                        match inner_cross {
-                            Some(v) => Room::Exact(Px((v - c0 - c1).max(0.0))),
-                            None => avail_sub(avail_cross, c0 + c1),
-                        },
-                    );
-                    let s = self.compute(it.id, Inputs { known, parent, avail, perform: false, basis_of: None });
-                    ax.cross(s)
+                    if let Some(s) = it.measured
+                        && (it.target - ax.main(s)).abs() < 1e-3
+                        && !self.s.plan[self.at(it.id)].percent
+                        && (inner_cross.is_none() || inner_cross.is_some_and(|v| ax.cross(s) <= (v - c0 - c1).max(0.0)))
+                    {
+                        ax.cross(s)
+                    } else {
+                        let known = ax.size(Some(it.target), None);
+                        let avail = ax.size(
+                            Room::Exact(Px(it.target)),
+                            match inner_cross {
+                                Some(v) => Room::Exact(Px((v - c0 - c1).max(0.0))),
+                                None => avail_sub(avail_cross, c0 + c1),
+                            },
+                        );
+                        let s = self.compute(it.id, Inputs { known, parent, avail, perform: false, basis_of: None });
+                        ax.cross(s)
+                    }
                 }
             };
-            it.cross = clamp_opt(it.cross, it.min_cross, it.max_cross).max(it.inset_cross);
+            it.cross = clamp_opt(stretched.unwrap_or(it.cross), it.min_cross, it.max_cross).max(it.inset_cross);
         }
     }
 
@@ -881,14 +1242,8 @@ impl<'a> Solver<'a> {
                     };
                 let main_at = if reverse { main_size - main_at - it.target } else { main_at };
                 let s = ax.size(it.target, it.cross);
-                let got = self.compute(
-                    it.id,
-                    Inputs { known: Size::new(Some(s.width), Some(s.height)), parent, avail: s.map(|v| Room::Exact(Px(v))), perform: true, basis_of: None },
-                    
-                );
                 let o = if ax.row { Point::new(main_at, cross_at) } else { Point::new(cross_at, main_at) };
-                let id = it.id;
-                self.set_rel(id, Point::new(c.origin.x + o.x, c.origin.y + o.y), got);
+                self.place_sized(it.id, parent, Point::new(c.origin.x + o.x, c.origin.y + o.y), s);
             }
             cross_pos += lc + gap_cross;
         }
@@ -901,77 +1256,81 @@ impl<'a> Solver<'a> {
             return;
         }
         let gaps = gap * (items.len() - 1) as f32;
-        let margins: f32 = items.iter().map(|it| ax.main_edges(it.margin).0 + ax.main_edges(it.margin).1).sum();
-        let sum_hypo: f32 = items.iter().map(|it| it.hypo).sum();
-        let growing = main > sum_hypo + margins + gaps;
-        for it in items.iter_mut() {
-            it.target = it.hypo;
-            let can = if growing { it.grow > 0.0 } else { it.shrink > 0.0 };
-            it.frozen = !can || (growing && it.basis > it.hypo) || (!growing && it.basis < it.hypo);
+        // collect_items 已将 target 初始化为 hypo，每项只属于一行。
+        let mut margins = 0.0;
+        let mut sum_hypo = 0.0;
+        let mut can_grow = false;
+        let mut can_shrink = false;
+        for it in items.iter() {
+            let (start, end) = ax.main_edges(it.margin);
+            margins += start + end;
+            sum_hypo += it.hypo;
+            can_grow |= it.grow > 0.0;
+            can_shrink |= it.shrink > 0.0;
         }
-        if (sum_hypo + margins + gaps - main).abs() < 0.01 {
+        let occupied = sum_hypo + margins + gaps;
+        let growing = main > occupied;
+        let flexible = if growing { can_grow } else { can_shrink };
+        if (occupied - main).abs() < 0.01 || !flexible {
             return;
         }
-        // 需要收缩时才求还没求的自动最小尺寸（写了 flex-basis 的项第 1 步已经求过）：基准是最大内容，放大不会小于最小内容
-        if !growing {
-            for it in items.iter_mut().filter(|it| it.min_auto && !it.frozen) {
+        for it in items.iter_mut() {
+            let can = if growing { it.grow > 0.0 } else { it.shrink > 0.0 };
+            if !can || (growing && it.basis > it.hypo) || (!growing && it.basis < it.hypo) {
+                it.state = FlexState::Frozen;
+            } else if !growing && it.min_auto {
                 it.min_auto = false;
                 it.min_main = Some(self.auto_min(it.id, it.margin, it.cross_hint, ax, parent, it.max_main));
             }
         }
+        let scaled = |it: &Item| it.shrink * (it.basis - it.inset_main).max(0.0);
         for _ in 0..8 {
-            let used: f32 = items.iter().map(|it| if it.frozen { it.target } else { it.basis }).sum::<f32>() + margins + gaps;
-            let free = main - used;
-            let unfrozen: SmallVec<[usize; 8]> = (0..items.len()).filter(|&i| !items[i].frozen).collect();
-            if unfrozen.is_empty() {
-                break;
-            }
-            if growing {
-                // grow 之和小于 1 时只分掉对应比例
-                let total: f32 = unfrozen.iter().map(|&i| items[i].grow).sum();
-                let share = free / total.max(1.0);
-                for &i in &unfrozen {
-                    items[i].target = items[i].basis + share * items[i].grow;
-                }
-            } else {
-                // 按“收缩系数 × 内容区基准尺寸”分摊（CSS 的 scaled flex shrink factor 用的是 inner flex base size）
-                let scaled = |it: &Item| it.shrink * (it.basis - it.inset_main).max(0.0);
-                let total: f32 = unfrozen.iter().map(|&i| scaled(&items[i])).sum();
-                for &i in &unfrozen {
-                    let k = if total > 0.0 { scaled(&items[i]) / total } else { 0.0 };
-                    items[i].target = items[i].basis + free * k;
-                }
-            }
-            // 违反最小 / 最大尺寸的项冻结在边界上（border-box 不小于内边距 + 边框）
-            let mut total_violation = 0.0f32;
-            let mut clamped: SmallVec<[(usize, f32); 8]> = SmallVec::new();
-            for &i in &unfrozen {
-                let it = &items[i];
-                let v = clamp_opt(it.target, it.min_main, it.max_main).max(it.inset_main);
-                total_violation += v - it.target;
-                clamped.push((i, v));
-            }
-            for &(i, v) in &clamped {
-                let it = &mut items[i];
-                let violated = (v - it.target).abs() > 1e-3;
-                let freeze = if total_violation.abs() < 1e-3 {
-                    true
-                } else if total_violation > 0.0 {
-                    violated && v > it.target
+            let mut used = 0.0;
+            let mut total = 0.0;
+            let mut active = false;
+            for it in items.iter() {
+                if it.state == FlexState::Frozen {
+                    used += it.target;
                 } else {
-                    violated && v < it.target
-                };
-                it.target = v;
-                if freeze {
-                    it.frozen = true;
+                    active = true;
+                    used += it.basis;
+                    total += if growing { it.grow } else { scaled(it) };
                 }
             }
-            if total_violation.abs() < 1e-3 {
+            if !active {
                 break;
             }
-        }
-        for it in items.iter_mut() {
-            it.target = it.target.max(it.inset_main);
+            let free = main - (used + margins + gaps);
+            let share = free / total.max(1.0);
+            // 先原位夹紧，只记越界方向。整行的净偏差决定下一轮冻结哪一侧。
+            let mut violation = 0.0f32;
+            for it in items.iter_mut().filter(|it| it.state != FlexState::Frozen) {
+                let raw = if growing {
+                    it.basis + share * it.grow
+                } else {
+                    let k = if total > 0.0 { scaled(it) / total } else { 0.0 };
+                    it.basis + free * k
+                };
+                it.target = clamp_opt(raw, it.min_main, it.max_main).max(it.inset_main);
+                let delta = it.target - raw;
+                violation += delta;
+                it.state = if delta > 1e-3 {
+                    FlexState::HitMin
+                } else if delta < -1e-3 {
+                    FlexState::HitMax
+                } else {
+                    FlexState::Active
+                };
+            }
+            if violation.abs() < 1e-3 {
+                break;
+            }
+            let freeze = if violation > 0.0 { FlexState::HitMin } else { FlexState::HitMax };
+            for it in items.iter_mut() {
+                if it.state == freeze {
+                    it.state = FlexState::Frozen;
+                }
+            }
         }
     }
 
@@ -1016,8 +1375,9 @@ impl<'a> Solver<'a> {
             let at = self.at(ch);
             self.s.shift[at] = Point::new(dx, dy);
             if dx != 0.0 || dy != 0.0 {
-                let o = &mut self.s.rel[at].at();
-                *o = Point::new(o.x + dx, o.y + dy);
+                self.record_original(at);
+                self.s.rel[at].x += dx;
+                self.s.rel[at].y += dy;
             }
         }
         for ch in children {

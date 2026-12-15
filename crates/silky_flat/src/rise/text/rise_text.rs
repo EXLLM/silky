@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::rise::config::CharRiseConfig;
 use crate::rise::constants::{FINISH_EPS, WRAP_EPS};
-use crate::rise::layout::{ordinals_in, takes_ordinal, unit_of, wrap_for, GlyphInst, Layout, LayoutKey, Schedule, Style, StyleKey, Tints, Unit};
+use crate::rise::layout::{ordinals_before, ordinals_in, takes_ordinal, unit_of, wrap_for, GlyphInst, Layout, LayoutKey, Schedule, Slot, Style, StyleKey, Tints, Unit};
 use crate::rise::paint::{clip_fronts, motion_margin};
 use crate::rise::select::SelectTint;
 use crate::rise::mix;
@@ -37,14 +37,25 @@ pub(crate) struct Arranged {
     pub(super) tickets: Vec<(Ticket, Range<usize>)>,
     /// 一行中间删掉了字：这一行删除处后面的字此刻往右偏多少，贴着退场的字的右缘滑回来（见 paint_with_tail）
     pub(super) tail: Option<(Px, Px, Px)>,
+    /// 入场中的字后，同一视觉行上的后缀位移：(行顶, 起始序号, 水平位移)
+    pub(super) insertion_tail: Option<(Px, u32, Px)>,
+    /// 输入使已有文字换行时的位移。
+    pub(crate) reflow: Option<glide::Reflow>,
     /// 页面缩放重新分行：新的折法（带着各字形从哪滑过来）、按多宽排的、此刻还差几成（见 Glide）
     pub(crate) glide: Option<(Rc<crate::text::Laid>, f32, f32)>,
 }
 
 impl Arranged {
+    pub(crate) fn insertion_shift(&self, slot: &Slot) -> Px {
+        match self.insertion_tail {
+            Some((row, from, dx)) if slot.row_top == row && slot.ordinal >= from => dx,
+            _ => Px(0.0),
+        }
+    }
+
     /// 都落定了：可以当普通的字画
     pub(crate) fn done(&self) -> bool {
-        !self.held && self.tickets.is_empty() && self.ghosts.is_empty() && self.leave.is_none() && self.tint.is_none() && self.tail.is_none() && self.glide.is_none() && self.layout.settled_at(self.elapsed)
+        !self.held && self.tickets.is_empty() && self.ghosts.is_empty() && self.leave.is_none() && self.tint.is_none() && self.tail.is_none() && self.glide.is_none() && self.reflow.is_none() && self.layout.settled_at(self.elapsed)
     }
 
     /// 位移、模糊伸出行框最远的距离
@@ -53,11 +64,33 @@ impl Arranged {
     }
 }
 
+// 输入框复用定位用的段落，只有真正重建 Layout 时才复制行。
+pub(super) enum MeasuredLines {
+    Owned(Vec<TextBlock>),
+    Shared(Rc<crate::lines::Para>),
+}
+
+impl MeasuredLines {
+    pub(super) fn as_slice(&self) -> &[TextBlock] {
+        match self {
+            Self::Owned(lines) => lines,
+            Self::Shared(para) => &para.lines,
+        }
+    }
+
+    pub(super) fn into_lines(self) -> Vec<TextBlock> {
+        match self {
+            Self::Owned(lines) => lines,
+            Self::Shared(para) => para.lines.clone(),
+        }
+    }
+}
+
 pub struct Measured {
     pub wrap_width: Option<Px>,
     pub size: Size<Px>,
     pub soft_wrapped: bool,
-    pub lines: Vec<TextBlock>,
+    pub(super) lines: MeasuredLines,
 }
 
 impl Measured {
@@ -80,8 +113,12 @@ pub struct Gauge {
 }
 
 impl Gauge {
+    pub(crate) fn with_lines(wrap_width: Option<Px>, size: Size<Px>, soft_wrapped: bool, para: Rc<crate::lines::Para>) -> Self {
+        Self { wide: smallvec::smallvec![Measured { wrap_width, size, soft_wrapped, lines: MeasuredLines::Shared(para) }], least: None }
+    }
+
     /// 按宽度 w 折行的那一份，取走
-    pub(super) fn take(&mut self, w: Px) -> Option<Vec<TextBlock>> {
+    pub(super) fn take(&mut self, w: Px) -> Option<MeasuredLines> {
         std::mem::take(&mut self.wide).into_iter().find(|m| m.reusable(w)).map(|m| m.lines)
     }
 }
@@ -271,7 +308,7 @@ impl RiseText {
 
     /// 声明文本已定稿、不会再变。配合 with_cache，测量阶段在宽度与字体不变时直接复用缓存排版的尺寸，
     /// 不再每帧对全文 paragraphs（逐行分配字符串、哈希查缓存）。
-    /// 流式中的文本不要置位：每帧的 paragraphs 同时保持文字系统的行缓存温热，新片段到达时只需重排末行
+    /// 流式文本与上次共用同一段字符串且样式不变时也复用。
     #[must_use]
     pub fn frozen(mut self, frozen: bool) -> Self {
         self.frozen = frozen;
@@ -316,7 +353,9 @@ impl RiseText {
             tint: self.tint.clone(),
             tickets: Vec::new(),
             tail: None,
+            insertion_tail: None,
             glide: None,
+            reflow: None,
         }
     }
 
@@ -335,7 +374,7 @@ impl RiseText {
     pub(super) fn advance(
         &self,
         state: Option<RiseState>,
-        measured: Option<Vec<TextBlock>>,
+        measured: Option<MeasuredLines>,
         key: LayoutKey,
         config: CharRiseConfig,
         now: f64,
@@ -363,8 +402,10 @@ impl RiseText {
                 composing: self.compose,
                 exits: Vec::new(),
                 exit_before: None,
+                insertion_end: None,
                 waiting: false,
                 glide: None,
+                reflow: None,
             },
         };
         // 上一次按多宽排的：页面缩放时比例每帧在变，风格跟着换、排版的键被清掉，要先记下来（见下面重新分行时滑过去）
@@ -390,13 +431,28 @@ impl RiseText {
         }
         let elapsed = (now - state.start).max(0.0);
 
+        let mut changed = None;
         // 文本未变（指针相等）时跳过前缀比较，长消息每帧省一次全文 memcmp
         if !shared_str_eq(&state.text, &self.text) {
             let (old, new) = (state.text.clone(), self.text.clone());
+            // 组字时只在同一行前插才用光标消除重复字母的歧义。
+            let caret = self.caret.filter(|&at| {
+                (!self.compose && !state.composing)
+                    || (self.compose && new.len() > old.len() && new.as_bytes().get(at).is_some_and(|&b| b != b'\n'))
+            });
+            let old_count = state.schedule.times.len();
             let edit = track_edit(
                 &mut state.schedule, &mut state.recent, state.composing, self.compose,
-                old.as_ref(), new.as_ref(), self.caret.filter(|_| !self.compose && !state.composing), elapsed, &config,
+                old.as_ref(), new.as_ref(), caret, elapsed, &config,
             );
+            let end = edit.pl + edit.new_len;
+            if animate && !self.nowrap && self.caret.is_some() && !config.instant_enter {
+                let mode = config.stagger_mode;
+                let start = ordinals_before(&old, edit.pl, old_count, mode);
+                changed = Some((old_count, start..start + ordinals_in(&new[edit.pl..end], mode)));
+            }
+            state.insertion_end = (animate && self.caret.is_some() && edit.new_len > 0
+                && new.as_bytes().get(end).is_some_and(|&b| b != b'\n')).then_some(end);
             self.track_exits(&mut state, edit, old.as_ref(), elapsed, animate);
         }
         state.composing = self.compose;
@@ -406,8 +462,21 @@ impl RiseText {
             let prev = state.layout.take();
             // 页面缩放途中同一段字按新的宽度重新分行：字从原来的地方滑过去，不一下子跳到新的一行
             let width_only = laid_w.is_some_and(|w| w != key.width) && shared_str_eq(&state.text, &self.text);
+
             let before = prev.clone().filter(|_| width_only && animate && pane.holds_rewinds());
-            let lines = measured.unwrap_or_else(|| self.shape_lines(pane, width));
+            let lines = measured.map(MeasuredLines::into_lines).unwrap_or_else(|| self.shape_lines(pane, width));
+            // 末尾继续打字且行高未变时，保留原来的字槽缓冲复用。
+            let reflow = changed.and_then(|(count, range)| {
+                let old = prev.as_ref()?;
+                if state.reflow.is_none() && lines.len() == old.lines.len() {
+                    let height = old.info.last()?.height;
+                    let single_row = lines.len() == 1 && height == self.line_height;
+                    if (single_row || range.start == count) && lines.last()?.size(self.line_height).height == height {
+                        return None;
+                    }
+                }
+                Some((old.clone(), count, range))
+            });
             let tints = match &self.rich {
                 Some((runs, _)) => Tints::from_runs(runs, self.color),
                 None => Tints::from_runs(&[], self.color),
@@ -421,6 +490,9 @@ impl RiseText {
             let face = glide::face(self.font_size, self.line_height);
             let old_w = laid_w.map_or(0.0, Px::as_f32);
             state.glide = before.and_then(|b| Glide::between(&b, old_w, state.glide.as_ref(), &layout, key.width.as_f32(), face, now));
+            state.reflow = reflow.and_then(|(old, count, range)| {
+                glide::Reflow::between(&old, &layout, state.reflow.as_ref(), count, range, self.line_height, &config, elapsed)
+            });
             state.layout = Some(Rc::new(layout));
             state.text = self.text.clone();
             state.key = Some(key);
@@ -441,11 +513,36 @@ impl RiseText {
         pre.leave = self.leave.map(|t| t - state.start);
         pre.ghosts = ghosts_at(&mut state.exits, &pre, elapsed);
         pre.tail = self.tail_of(&state, elapsed);
+        pre.insertion_tail = self.insertion_tail(&state, elapsed);
+        if pre.layout.settled_at(elapsed) {
+            state.insertion_end = None;
+        }
         if state.glide.as_ref().is_some_and(|g| g.left(now) <= 0.0) {
             state.glide = None;
         }
+        if state.reflow.as_ref().is_some_and(|r| !r.active(elapsed)) {
+            state.reflow = None;
+        }
+        pre.reflow = state.reflow.clone();
         pre.glide = state.glide.as_ref().map(|g| (g.laid.clone(), g.width, g.left(now)));
         (pre, state)
+    }
+
+    pub(super) fn insertion_tail(&self, state: &RiseState, elapsed: f64) -> Option<(Px, u32, Px)> {
+        let end = state.insertion_end?;
+        let layout = state.layout.as_ref()?;
+        let (front, right) = follow_position(state, end, elapsed, self.font_size)?;
+        if layout.bidi_at(end) {
+            return None;
+        }
+        let (x, row) = layout.position_of(end, self.line_height)?;
+        // 折到别行的字保留该行的排版位置，不能拿上一行的 x 来平移。
+        if Px(front.y) != row {
+            return None;
+        }
+        let dx = Px(right.clamp(0.0, front.x.max(0.0))) - x;
+        let ordinal = ordinals_before(&state.text, end, state.schedule.times.len(), state.style.cfg.stagger_mode);
+        (dx < Px(0.0)).then_some((row, ordinal as u32, dx))
     }
 
     /// 最近一次删除处后面同一行还有字时：(行顶, 删除处的 x, 此刻往右偏多少)，见 paint_with_tail。

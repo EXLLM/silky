@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::atlas::GlyphAtlas;
 use crate::renderer::{DrawOutcome, Renderer};
 use crate::*;
 
@@ -26,12 +25,11 @@ impl Pane {
         let began = Instant::now();
         let scheduled = crate::frame_clock::schedule_at(began);
         // 帧率上限：离上一帧开始还不到最短间隔就先不画，到点再要
-        if let Some(min) = crate::frame_limit::min_interval() {
-            if let Some(due) = self.cap_last.map(|l| l + min).filter(|d| scheduled + Duration::from_micros(300) < *d) {
-                self.arm_cap(due, rt);
-                return;
-            }
-            self.cap_last = Some(scheduled);
+        if let Some(min) = crate::frame_limit::min_interval()
+            && let Some(due) = self.cap_last.map(|l| l + min).filter(|d| scheduled + Duration::from_micros(300) < *d)
+        {
+            self.arm_cap(due, rt);
+            return;
         }
         let free = crate::frame_limit::free_running();
         let chained = self.chain_next;
@@ -59,6 +57,9 @@ impl Pane {
         if !update && !self.motion_live && !self.rendered.replays() && !self.redraw {
             return;
         }
+        if crate::frame_limit::min_interval().is_some() {
+            self.cap_last = Some(scheduled);
+        }
         let paced = if update || self.motion_live { None } else { self.rendered.replay_every() };
         self.chained = std::mem::take(&mut self.chain_next);
         // 隔着定时器的帧不是一串连续的帧，帧间隔不说明赶没赶上这次刷新
@@ -70,18 +71,29 @@ impl Pane {
         if update {
             self.update_scene(rt);
             self.uploaded = false;
+            rt.clear_frame_wanted();
+        } else if self.motion_live {
+            // 内容没重写、只有动画在动：悬停要跟着动过的那一层重算。
+            // 重写的那条路 update_scene 末尾已经算过一次，这里不重复
+            self.rehover();
         }
         self.redraw = false;
         crate::frame_clock::note_replay(frame_time);
 
         let tree_done = Instant::now();
         let size = self.platform.device_size();
+        let mut skip_parked = false;
+        let mut skip_retry = false;
         if let Some(r) = self.renderer.as_mut() {
             r.resize(size);
             let clear = clear_color(self.transparent && r.is_transparent(), self.opaque_clear);
             let platform = &self.platform;
             match r.draw(&mut self.rendered.scene, &self.motion.values, frame_time, &mut self.atlas, clear, ahead, self.uploaded, || pre_present(&**platform)) {
-                DrawOutcome::Skipped => self.redraw = true,
+                DrawOutcome::Skipped { retry } => {
+                    self.redraw = true;
+                    skip_retry = retry && !self.skip_retried;
+                    skip_parked = !skip_retry;
+                }
                 DrawOutcome::Presented => {
                     // 图传上去了：表不再抓着解码出来的像素
                     if !std::mem::replace(&mut self.uploaded, true) {
@@ -92,6 +104,7 @@ impl Pane {
                 }
             }
         }
+        self.skip_retried = skip_retry;
         if crate::renderer::profile::enabled() {
             crate::renderer::profile::frame(update.then(|| tree_done - began), tree_done.elapsed());
         }
@@ -111,7 +124,7 @@ impl Pane {
             self.notify_focus_changes(rt);
         }
         // 动着的表、还在走的层、重放：接着要帧
-        let more = self.redraw || self.content_pending() || (self.full && !self.atlas_retried) || self.motion_live;
+        let more = (self.redraw && !skip_parked) || self.content_pending() || (self.full && !self.atlas_retried) || self.motion_live;
         let replay = self.rendered.replays();
         let paced = self.rendered.replay_every().filter(|_| replay && !more);
         self.chain_next = more || (replay && paced.is_none());
@@ -160,7 +173,7 @@ impl Pane {
                 // 新渲染器的字形贴图是空的。贴图集留着的话，它记着的字形都当作已经上传，不会再传：
                 // 移动端切后台再回来（表面重建）之后，切走之前显示过的字全成了空白，只有新出现的字能显示。
                 // 图片的贴图也没了：全部重画一遍
-                self.atlas = GlyphAtlas::new();
+                self.atlas.reset();
                 r.set_transparent(self.transparent);
                 self.renderer = Some(r);
                 self.full = true;
@@ -176,9 +189,10 @@ impl Pane {
     /// 一帧开头：推进重放的内容与各层动画，据此标出要重画的表
     pub(super) fn advance(&mut self, now: Instant, rt: &mut Rt) {
         // 搭车的排在后面：它们看的往往是前面那些刚推进到的（滚动走到哪了）
-        let ticks = self.rendered.replay.clone();
-        let (ride, drive): (Vec<_>, Vec<_>) = ticks.into_iter().partition(|r| r.2 == Pace::Ride);
-        for (id, tick, pace) in drive.into_iter().chain(ride) {
+        let ticks: smallvec::SmallVec<[_; 8]> = self.rendered.replay.iter().cloned().collect();
+        let drive = ticks.iter().filter(|r| r.2 != Pace::Ride);
+        let ride = ticks.iter().filter(|r| r.2 == Pace::Ride);
+        for &(id, ref tick, pace) in drive.chain(ride) {
             // 表这一帧本来就要重画、会重新登记：不用推进。搭车的每帧都叫到
             let skip = pace != Pace::Ride && (self.full || self.surface_ticks.contains_key(&id)
                 || self.screen.as_ref().is_none_or(|root| root.needs_surface(TickHandle(id))));
@@ -195,8 +209,7 @@ impl Pane {
         for id in self.motion.settled(now) {
             self.dirty_owner(id);
         }
-        // 内容挪到了光标底下（或挪走了）
-        self.rehover();
+        // 悬停的重算统一在 draw() 里做一次（这里算会与 update_scene 重复一遍）
     }
 
     /// 由根按动画层此刻的位置重算悬停，更新平台的光标。

@@ -4,5 +4,5 @@
     <style name="SilkyTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/silky_page</item>
     </style>
-    <color name="silky_page">#ffffff</color>
+    <color name="silky_page">#f0f3f7</color>
 </resources>

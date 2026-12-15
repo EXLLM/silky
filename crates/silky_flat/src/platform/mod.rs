@@ -242,6 +242,11 @@ pub trait ImeTarget {
     /// 窗口里的点落在第几个码元前
     fn offset_at(&mut self, point: Point<Px>) -> Option<usize>;
     fn apply(&mut self, edit: ImeEdit<'_>);
+    /// 文本内容的版本标识 `(目标 id, text_version, is_secret)`：未变时平台可跳过文本切片与哈希
+    #[doc(hidden)]
+    fn text_key(&mut self) -> Option<(u64, u64, bool)> {
+        None
+    }
 }
 
 /// 平台窗口把事件交给界面的接口（由 Pane 实现）

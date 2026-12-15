@@ -114,9 +114,13 @@ pub struct SelectFade {
     version: u64,
     /// 所有渐变都走完的时刻
     until: f64,
+    /// 当前仍有排队等待起步（at > now）的索引包络区间，避免 start 全量扫描 fades
+    queued: Range<usize>,
     removed: Option<Rc<[f32]>>,
     /// 静止时不必逐帧重新取值
     settled: Option<Rc<[f32]>>,
+    /// 动画期间复用的选中程度切片缓冲
+    scratch: Option<Rc<[f32]>>,
 }
 
 fn values(fades: &[Fade], now: f64) -> Rc<[f32]> {
@@ -133,6 +137,8 @@ impl SelectFade {
             self.removed = self.fades.iter().any(|f| f.to > 0.0 || f.value(now) > 0.0).then(|| values(&self.fades, now));
             self.fades.clear();
             self.settled = None;
+            self.scratch = None;
+            self.queued = 0..0;
             self.bytes = None;
             self.range = 0..0;
         }
@@ -173,25 +179,79 @@ impl SelectFade {
     /// 拖着选的时候越过换行（或一下跨过一串标点）会一次多出一大段，这一段按 SWEEP 错开、还在排队；
     /// 鼠标接着动一下只多一两个字，各排各的话这一两个字马上变色，抢在前面还没轮到的字之前，颜色就跳着走了
     fn start(&mut self, r: Range<usize>, to: f32, dur: f32, forward: bool, now: f64) {
-        let waiting = |f: &Fade| f.to == to && f.at > now;
-        let mut queue: Vec<usize> = if forward {
-            (0..r.start).filter(|&i| waiting(&self.fades[i])).collect()
-        } else {
-            (r.end..self.fades.len()).rev().filter(|&i| waiting(&self.fades[i])).collect()
-        };
-        let head = queue.first().map_or(now, |&i| self.fades[i].at).max(now);
-        if forward {
-            queue.extend(r);
-        } else {
-            queue.extend(r.rev());
+        if now >= self.until {
+            self.queued = 0..0;
         }
-        let step = STAGGER.min(SWEEP / queue.len() as f32);
-        for (order, i) in queue.into_iter().enumerate() {
-            let at = head + f64::from(step * order as f32);
-            // 排在后面的字要等一会儿才起步：等的时候先把此刻的变化刹住（见 Track 的 delay）
-            let f = self.fades[i];
-            self.fades[i] = Fade { k: f.k.carried(f.value(now), to, now, dur, (at - now) as f32, EASE), to, at };
-            self.until = self.until.max(at + f64::from(dur));
+        let len = self.fades.len();
+        let scan_start = self.queued.start.min(r.start);
+        let scan_end = self.queued.end.min(len).max(r.end);
+        let waiting = |f: &Fade| f.to == to && f.at > now;
+        let mut head_at: Option<f64> = None;
+        let mut wait_count = 0usize;
+        if forward {
+            for i in scan_start..r.start {
+                if waiting(&self.fades[i]) {
+                    head_at.get_or_insert(self.fades[i].at);
+                    wait_count += 1;
+                }
+            }
+        } else {
+            for i in (r.end..scan_end).rev() {
+                if waiting(&self.fades[i]) {
+                    head_at.get_or_insert(self.fades[i].at);
+                    wait_count += 1;
+                }
+            }
+        }
+        let total = wait_count + r.len();
+        if total == 0 {
+            return;
+        }
+        let head = head_at.unwrap_or(now).max(now);
+        let step = STAGGER.min(SWEEP / total as f32);
+        let mut order = 0usize;
+        let r_start = r.start;
+        let r_end = r.end;
+        if forward {
+            for i in scan_start..r_start {
+                if waiting(&self.fades[i]) {
+                    let at = head + f64::from(step * order as f32);
+                    order += 1;
+                    let f = self.fades[i];
+                    self.fades[i] = Fade { k: f.k.carried(f.value(now), to, now, dur, (at - now) as f32, EASE), to, at };
+                    self.until = self.until.max(at + f64::from(dur));
+                }
+            }
+            for i in r {
+                let at = head + f64::from(step * order as f32);
+                order += 1;
+                let f = self.fades[i];
+                self.fades[i] = Fade { k: f.k.carried(f.value(now), to, now, dur, (at - now) as f32, EASE), to, at };
+                self.until = self.until.max(at + f64::from(dur));
+            }
+        } else {
+            for i in (r_end..scan_end).rev() {
+                if waiting(&self.fades[i]) {
+                    let at = head + f64::from(step * order as f32);
+                    order += 1;
+                    let f = self.fades[i];
+                    self.fades[i] = Fade { k: f.k.carried(f.value(now), to, now, dur, (at - now) as f32, EASE), to, at };
+                    self.until = self.until.max(at + f64::from(dur));
+                }
+            }
+            for i in r.rev() {
+                let at = head + f64::from(step * order as f32);
+                order += 1;
+                let f = self.fades[i];
+                self.fades[i] = Fade { k: f.k.carried(f.value(now), to, now, dur, (at - now) as f32, EASE), to, at };
+                self.until = self.until.max(at + f64::from(dur));
+            }
+        }
+        if self.queued.is_empty() {
+            self.queued = r_start..r_end;
+        } else {
+            self.queued.start = self.queued.start.min(r_start);
+            self.queued.end = self.queued.end.max(r_end);
         }
     }
 
@@ -202,7 +262,16 @@ impl SelectFade {
     /// 这一帧的选中状态；没有字处于选中或渐变中时为 None，RiseText 按整行绘制
     pub fn tint(&mut self, now: f64, color: Hsl) -> Option<SelectTint> {
         let amounts = if self.animating(now) {
-            values(&self.fades, now)
+            if let Some(slice) = self.scratch.as_mut().and_then(Rc::get_mut).filter(|s| s.len() == self.fades.len()) {
+                for (dst, f) in slice.iter_mut().zip(&self.fades) {
+                    *dst = f.value(now);
+                }
+                Rc::clone(self.scratch.as_ref().unwrap())
+            } else {
+                let v = values(&self.fades, now);
+                self.scratch = Some(Rc::clone(&v));
+                v
+            }
         } else {
             self.settled.get_or_insert_with(|| values(&self.fades, now)).clone()
         };

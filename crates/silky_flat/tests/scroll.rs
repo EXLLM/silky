@@ -9,6 +9,9 @@ use silky_flat::platform::headless::Headless;
 use silky_flat::Ui as Pen;
 use silky_flat::*;
 
+// 同 check::stage::gpu，避免 Vulkan 加载器并发创建和释放实例。
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const SCALE: f32 = 1.5;
 /// 重画一次之后，往前、往后各能滚多远不用再重画
 const AHEAD: f32 = 120.0;
@@ -148,6 +151,7 @@ impl Ui {
 /// 滚动途中不重画：只有起步、滚出备好的范围、停下时各画一次
 #[test]
 fn scrolling_replays_until_the_prepared_range_runs_out() {
+    let _gpu = GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ui) = ui() else { return };
     ui.scroll(1.3, 160);
     let mut frames = 0;
@@ -166,6 +170,7 @@ fn scrolling_replays_until_the_prepared_range_runs_out() {
 /// 滚动途中每一帧都与同一位置整个重画的一样：字按 1/4 像素走，框的边、软裁切也对得上
 #[test]
 fn a_scrolled_frame_is_the_redrawn_frame() {
+    let _gpu = GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ui) = ui() else { return };
     for (step, n) in [(0.37, 9), (2.9, 14), (-1.13, 11), (0.08, 6)] {
         ui.scroll(step, 1000);
@@ -186,6 +191,7 @@ fn a_scrolled_frame_is_the_redrawn_frame() {
 /// 滚动途中按下鼠标：监听里按画的时候记下的位置算，先把层落到此刻的位置；之后接着滚
 #[test]
 fn pressing_lands_the_scrolled_layer_first() {
+    let _gpu = GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ui) = ui() else { return };
     ui.scroll(2.3, 1000);
     for _ in 0..12 {

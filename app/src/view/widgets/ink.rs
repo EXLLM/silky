@@ -92,8 +92,7 @@ inks! {
     LINE_SOFT = |t| mix(t.line, t.panel, 0.2);
     /// 看不见的底：要从它渐变过去的
     CLEAR = |_t| hsl(0.0, 0.0, 0.0, 0.0);
-    /// 输入框、选择框、卡片的底与边
-    FIELD = |t| t.input_bg;
+    /// 控件的边
     EDGE = |t| t.input_bd;
     /// 小标签的底
     CHIP = |t| t.hover;

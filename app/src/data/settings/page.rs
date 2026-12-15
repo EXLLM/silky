@@ -261,7 +261,7 @@ impl Default for DeleteMotion {
     }
 }
 
-/// 条目滚进视口时的入场（见 view/widgets/scroll_reveal.rs）：自上而下依次落下的时长与错开间隔。默认与抽屉条目相同
+/// 条目滚进视口时的入场（见 view/widgets/scroll_reveal.rs）：自上而下依次落下的时长与错开间隔。第一行在面板滑动初段入场
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct EntryMotion {
@@ -277,7 +277,7 @@ pub(crate) struct EntryMotion {
 
 impl Default for EntryMotion {
     fn default() -> Self {
-        Self { duration: 0.6, delay: 0.15, stagger: 0.07, speed: 1.0 }
+        Self { duration: 0.6, delay: 0.08, stagger: 0.07, speed: 1.0 }
     }
 }
 
@@ -472,8 +472,10 @@ pub(crate) struct PageSettings {
     pub(crate) input_border: bool,
     /// 镂空：设置里的输入框、缩略图、编辑提示条不铺底色
     pub(crate) hollow: bool,
-    /// 输入框聚焦时外面的一圈辉光（聊天输入框与设置里的输入框）
+    /// 输入框外面的一圈辉光（聊天输入框与设置里的输入框）
     pub(crate) input_glow: bool,
+    /// 开启辉光后，未聚焦时也保持亮起
+    pub(crate) input_glow_always: bool,
     /// 没开玻璃时，对话管理与设置的背景图上盖一层淡白
     pub(crate) image_veil: bool,
     /// 抽屉打开时模糊底下的画面：普通对话页、视觉小说
@@ -681,7 +683,8 @@ impl Default for PageSettings {
             lines: false,
             input_border: false,
             hollow: true,
-            input_glow: false,
+            input_glow: true,
+            input_glow_always: false,
             image_veil: false,
             chat_blur: false,
             vn_blur: false,

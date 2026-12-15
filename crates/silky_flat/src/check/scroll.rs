@@ -84,6 +84,81 @@ fn scrolling_moves_the_node_table_and_nothing_else() {
     assert!(!s.e.wheel(Point::new(5000.0, 5.0), &wheel_event()).0, "不在里面");
 }
 
+#[test]
+fn clipped_text_gets_glyphs_on_the_frame_it_scrolls_into_view() {
+    static LABEL: Skin = block().h(100.0);
+    static TEXT: Type = ty(14.0, Ink(1));
+    let mut s = stage();
+    let scroll = Rc::new(Fixed::default());
+    s.e.write(0.0, true, |ui| {
+        ui.scroller(&VIEW, 0, scroll.clone(), |ui| {
+            ui.node(&TALL, 0, |ui| {
+                for i in 0..8 {
+                    ui.text_key(&LABEL, &TEXT, if i == 7 { "last" } else { "first" }, i);
+                }
+            });
+        });
+    });
+    s.e.solve(Size::new(Room::Exact(Px(s.vp[0])), Room::Exact(Px(s.vp[1]))));
+    s.e.settle(Point::default(), Point::default(), true);
+
+    let last = s.e.slot_of(s.e.rows().len() - 1);
+    let has_last = |s: &Stage| s.e.layer.borrow().insts.iter().any(|g| g.node == last);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(!has_last(&s));
+
+    scroll.y.set(600.0);
+    s.e.tick(0.1);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(has_last(&s));
+
+    scroll.y.set(0.0);
+    s.e.tick(0.2);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(!has_last(&s));
+}
+
+#[test]
+fn clipped_text_replays_the_load_wave_when_it_reenters() {
+    use crate::engine::Piece;
+    use crate::text_fx::{TextFx, set_text_fx};
+
+    static LABEL: Skin = block();
+    static TEXT: Type = ty(14.0, Ink(1));
+    set_text_fx(TextFx { wave: true, ..Default::default() });
+    let mut s = stage();
+    let scroll = Rc::new(Fixed::default());
+    s.e.write(0.0, true, |ui| {
+        ui.scroller(&VIEW, 0, scroll.clone(), |ui| {
+            ui.entrance(true, SLOW);
+            ui.node(&TALL, 0, |ui| {
+                for i in 0..8 {
+                    ui.node(&ITEM, i, |ui| ui.text(&LABEL, &TEXT, "选项"));
+                }
+            });
+        });
+    });
+    s.e.solve(Size::new(Room::Exact(Px(s.vp[0])), Room::Exact(Px(s.vp[1]))));
+    s.e.settle(Point::default(), Point::default(), true);
+    let first = 3;
+    let wave_visible = |s: &Stage| s.e.pieces().iter().any(|p| matches!(p, Piece::Swap(i) if *i == first));
+
+    s.e.paint_visible_text(&mut s.g);
+    assert!(wave_visible(&s));
+    s.e.tick(2.0);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(!wave_visible(&s));
+
+    scroll.y.set(600.0);
+    s.e.tick(3.0);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(!wave_visible(&s));
+    scroll.y.set(0.0);
+    s.e.tick(4.0);
+    s.e.paint_visible_text(&mut s.g);
+    assert!(wave_visible(&s));
+}
+
 pub(super) fn opacity(s: &Stage, row: usize) -> f32 {
     let l = s.e.layer.borrow();
     l.opacity(&l.nodes[s.e.slot_of(row) as usize])

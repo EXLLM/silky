@@ -21,9 +21,15 @@ struct Varying {
     @location(1) @interpolate(flat) src: vec4<f32>,
     @location(2) @interpolate(flat) blur: vec4<f32>,
     @location(3) @interpolate(flat) ink: vec4<f32>,
+    // 每个输出纹素的高斯权重总和相同（包括落在源区域外的权重）。
+    @location(4) @interpolate(flat) weight_sum: f32,
 }
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
+
+fn gaussian_weight(d: f32, inv: f32) -> f32 {
+    return exp(d * d * inv);
+}
 
 @vertex
 fn vs_blur(@builtin(vertex_index) vertex_id: u32, inst: Inst) -> Varying {
@@ -35,6 +41,21 @@ fn vs_blur(@builtin(vertex_index) vertex_id: u32, inst: Inst) -> Varying {
     out.src = inst.src;
     out.blur = inst.blur;
     out.ink = inst.ink;
+    out.weight_sum = 1.0;
+    let sigma = inst.blur.x;
+    if (sigma >= 0.05) {
+        // step 是整数，pad 也是整数，所有输出中心的小数部分都一样。
+        let phase = fract(0.5 * inst.blur.z);
+        let reach = ceil(sigma * 3.0);
+        let k0 = i32(floor(phase - reach));
+        let k1 = i32(ceil(phase + reach));
+        let inv = -0.5 / (sigma * sigma);
+        var total = 0.0;
+        for (var k = k0; k <= k1; k += 1) {
+            total += gaussian_weight(f32(k) + 0.5 - phase, inv);
+        }
+        out.weight_sum = max(total, 1e-6);
+    }
     return out;
 }
 
@@ -47,7 +68,7 @@ fn ink_alpha(s: f32, ink: vec4<f32>) -> f32 {
 }
 
 // mode 0：单色贴图集（覆盖率在 r，校正后铺到四个通道）；1：彩色（非预乘，这里先预乘，透明纹素才不会把模糊压暗）；
-// 2：暂存贴图，已经是模糊用的表示
+// 2：预乘图片或暂存贴图，已经是模糊用的表示
 fn fetch(src: vec4<f32>, x: i32, y: i32, mode: u32, ink: vec4<f32>) -> vec4<f32> {
     let t = textureLoad(t_src, vec2<i32>(i32(src.x) + x, i32(src.y) + y), 0);
     if (mode == 0u) {
@@ -64,7 +85,7 @@ fn convolve(v: Varying, along: f32, across: i32, horizontal: bool, first_pass: b
     let sigma = v.blur.x;
     let pad = v.blur.y;
     let step = v.blur.z;
-    let mode = select(2u, select(0u, 1u, v.blur.w > 0.5), first_pass);
+    let mode = select(2u, u32(v.blur.w + 0.5), first_pass);
     let len = select(i32(v.src.w), i32(v.src.z), horizontal);
     // 这个输出纹素的中心，换算到源纹素坐标
     let c = (along + 0.5) * step - pad;
@@ -79,24 +100,20 @@ fn convolve(v: Varying, along: f32, across: i32, horizontal: bool, first_pass: b
         return fetch(v.src, across, k, mode, v.ink);
     }
     let reach = ceil(sigma * 3.0);
-    let k0 = i32(floor(c - reach));
-    let k1 = i32(ceil(c + reach));
+    let k0 = max(0, i32(floor(c - reach)));
+    let k1 = min(len - 1, i32(ceil(c + reach)));
     let inv = -0.5 / (sigma * sigma);
     var acc = vec4<f32>(0.0);
-    var total = 0.0;
     for (var k = k0; k <= k1; k += 1) {
         let d = f32(k) + 0.5 - c;
-        let w = exp(d * d * inv);
-        total += w;
-        if (k >= 0 && k < len) {
-            if (horizontal) {
-                acc += w * fetch(v.src, k, across, mode, v.ink);
-            } else {
-                acc += w * fetch(v.src, across, k, mode, v.ink);
-            }
+        let w = gaussian_weight(d, inv);
+        if (horizontal) {
+            acc += w * fetch(v.src, k, across, mode, v.ink);
+        } else {
+            acc += w * fetch(v.src, across, k, mode, v.ink);
         }
     }
-    return acc / max(total, 1e-6);
+    return acc / v.weight_sum;
 }
 
 @fragment

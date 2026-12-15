@@ -151,9 +151,34 @@ impl DesktopPlatform {
 /// 在后台线程里跑；都没有、门户不在时报“读不到”。启动时读一次，之后窗口每次拿到焦点再读（在系统设置里换了外观，切回来就跟上）
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_color_scheme(proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>) {
-    let _ = std::thread::Builder::new().name("silky_color_scheme".into()).spawn(move || {
-        let _ = proxy.lock().unwrap_or_else(PoisonError::into_inner).send_event(UserEvent::Appearance(portal_color_scheme()));
-    });
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+    const MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+    {
+        let mut last = LAST_CHECK.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_some_and(|t| now.saturating_duration_since(t) < MIN_INTERVAL) {
+            return;
+        }
+        if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *last = Some(now);
+    }
+
+    if std::thread::Builder::new()
+        .name("silky_color_scheme".into())
+        .spawn(move || {
+            let dark = portal_color_scheme();
+            IN_FLIGHT.store(false, Ordering::Release);
+            let _ = proxy.lock().unwrap_or_else(PoisonError::into_inner).send_event(UserEvent::Appearance(dark));
+        })
+        .is_err()
+    {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -476,7 +501,8 @@ impl Runner {
                 }
                 w.with_handler(|h| h.frame());
             }
-            WindowEvent::Moved(_) => w.refresh.set(None),
+            // 拖动窗口时 Moved 高频触发，由 frame_interval 的 2 秒 RECHECK 间隔刷新即可，避免每像素清缓存触发 EnumDisplaySettingsExW
+            WindowEvent::Moved(_) => {}
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 w.refresh.set(None);
                 let s = w.pane.inner_size();
@@ -491,9 +517,14 @@ impl Runner {
             WindowEvent::Occluded(occluded) => {
                 if w.occluded.replace(occluded) && !occluded {
                     w.report_size();
+                    w.request_frame();
                 }
             }
             WindowEvent::Focused(f) => {
+                if !f && w.pressed.take().is_some() {
+                    let event = PointerMove { at: w.cursor.get(), held: None, mods: w.modifiers.get() };
+                    w.with_handler(|h| h.input(RawInput::PointerMove(event)));
+                }
                 w.active.set(f);
                 w.with_handler(|h| h.active(f));
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

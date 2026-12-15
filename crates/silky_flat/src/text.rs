@@ -86,6 +86,8 @@ pub(crate) struct GlyphRun {
 pub(crate) struct Laid {
     width: Option<u32>,
     pub lines: Vec<TextBlock>,
+    // 截断前各段的字节数，颜色仍按原文定位。
+    original: Vec<u32>,
     pub size: Size<f32>,
     run: RefCell<Option<Rc<GlyphRun>>>,
     /// 换了折法时各字形从原来的地方滑过来（见 glide_from）
@@ -162,7 +164,7 @@ pub(crate) struct TextEngine {
 }
 
 /// 没有节点拿着的整形结果留多少条：抽屉收起又打开、列表滚出去又滚回来时还在
-const IDLE_KEEP: usize = 512;
+const IDLE_KEEP: usize = 256;
 
 impl TextEngine {
     pub fn new(ts: Arc<Typesetter>) -> Self {
@@ -191,7 +193,7 @@ impl TextEngine {
         } else {
             (spans.iter().map(|x| run(x.len as usize, x.ty)).collect(), spans.iter().map(|x| (x.len, x.ty.ink)).collect())
         };
-        let x = Rc::new(Shaped { text: s.to_owned().into(), runs, inks, ty: t, laid: RefCell::default(), least: Cell::new(None) });
+        let x = Rc::new(Shaped { text: Str::new(s), runs, inks, ty: t, laid: RefCell::default(), least: Cell::new(None) });
         self.cache.insert(key, (x.clone(), now));
         x
     }
@@ -221,18 +223,45 @@ impl TextEngine {
 impl Shaped {
     pub fn laid(&self, width: Option<f32>, te: &TextEngine) -> Rc<Laid> {
         let t = self.ty;
-        let bits = width.map(f32::to_bits);
-        if let Some(l) = self.laid.borrow().iter().find(|l| l.width == bits) {
-            return l.clone();
+        let bits = width.map(|w| (w * 1000.0).round().to_bits());
+        if let Some(hit) = {
+            let mut m = self.laid.borrow_mut();
+            m.iter().position(|l| l.width == bits).map(|pos| {
+                if pos + 1 != m.len() {
+                    let l = m.remove(pos);
+                    m.push(l);
+                }
+                m.last().unwrap().clone()
+            })
+        } {
+            return hit;
         }
         let single = t.wrap != Wrap::Wrap;
         let fs = Px(t.size);
         let mut lines = te.ts.paragraphs(self.text.clone(), fs, &self.runs, Fold { width: width.filter(|_| !single).map(Px), rows: (t.clamp > 0).then_some(usize::from(t.clamp)) });
+        let mut original = Vec::new();
         if let (Wrap::Ellipsis, Some(w)) = (t.wrap, width) {
-            for line in &mut lines {
+            let (mut start, mut first, mut base) = (0, 0, 0);
+            for (i, line) in lines.iter_mut().enumerate() {
+                let end = start + line.text.len();
                 if line.shape.width > Px(w + 0.5) {
-                    *line = truncate(line, &self.runs, Px(w), fs, &te.ts);
+                    while first < self.runs.len() && base + self.runs[first].len <= start {
+                        base += self.runs[first].len;
+                        first += 1;
+                    }
+                    let mut runs = smallvec::SmallVec::<[RunStyle; 4]>::new();
+                    let mut at = base;
+                    for r in &self.runs[first..] {
+                        let next = at + r.len;
+                        runs.push(RunStyle { len: next.min(end) - at.max(start), ..r.clone() });
+                        if next >= end { break; }
+                        at = next;
+                    }
+                    original.resize(i + 1, u32::MAX);
+                    original[i] = line.text.len() as u32;
+                    *line = truncate(line, &runs, Px(w), fs, &te.ts);
                 }
+                start = end + 1;
             }
         }
         let lh = t.line_height();
@@ -245,7 +274,7 @@ impl Shaped {
         if lines.is_empty() {
             size.height = lh;
         }
-        let l = Rc::new(Laid { width: bits, lines, size, run: RefCell::new(None), glide: RefCell::new(None), left: Cell::new(0.0) });
+        let l = Rc::new(Laid { width: bits, original, lines, size, run: RefCell::new(None), glide: RefCell::new(None), left: Cell::new(0.0) });
         let mut m = self.laid.borrow_mut();
         if m.len() == 4 {
             m.remove(0);
@@ -271,6 +300,21 @@ impl Shaped {
 
     /// 最后的宽度里用哪一种折法：只看内容与宽度（没取整到像素的，与量高度时的是同一个），与以前量过什么无关
     pub fn fit(&self, w: f32, te: &TextEngine) -> Rc<Laid> {
+        let bits = Some(w.to_bits());
+        if let Some(hit) = {
+            let mut m = self.laid.borrow_mut();
+            let pos = m.iter().position(|l| l.width == bits)
+                .or_else(|| m.iter().position(|l| l.width.is_none() && l.size.width <= w + 1e-3));
+            pos.map(|pos| {
+                if pos + 1 != m.len() {
+                    let l = m.remove(pos);
+                    m.push(l);
+                }
+                m.last().unwrap().clone()
+            })
+        } {
+            return hit;
+        }
         let whole = self.laid(None, te);
         if whole.size.width <= w + 1e-3 { whole } else { self.laid(Some(w), te) }
     }
@@ -279,7 +323,7 @@ impl Shaped {
 impl Laid {
     /// 已经折好的
     pub fn of(lines: &[TextBlock], size: Size<f32>) -> Self {
-        Self { width: None, lines: lines.iter().cloned().collect(), size, run: RefCell::new(None), glide: RefCell::new(None), left: Cell::new(0.0) }
+        Self { width: None, original: Vec::new(), lines: lines.iter().cloned().collect(), size, run: RefCell::new(None), glide: RefCell::new(None), left: Cell::new(0.0) }
     }
 
     /// 同一段字换了折法（页面缩放时重新分行）：各字形从 old 此刻画在的地方滑到新的位置（old 自己还在滑的，同一行里的按它此刻的位置）。
@@ -365,11 +409,18 @@ impl Laid {
         let lh = t.lh;
         let mut top = 0.0f32;
         let (mut k, mut end, mut base) = (0usize, inks.first().map_or(u32::MAX, |x| x.0), 0u32);
-        for line in &self.lines {
+        for (i, line) in self.lines.iter().enumerate() {
+            let original = self.original.get(i).copied().filter(|&n| n != u32::MAX);
             let l = &line.shape;
             let rows = line.spans();
-            let mut line = line.clone();
-            line.set_block_width(Px(width));
+            let mut bidi;
+            let line = if line.is_bidi() {
+                bidi = line.clone();
+                bidi.set_block_width(Px(width));
+                &bidi
+            } else {
+                line
+            };
             let baseline = (Px(lh) - l.ascent - l.descent) * 0.5 + l.ascent;
             let offset = |i: usize| -> f32 {
                 if let Some((left, right)) = line.row_extent(i) {
@@ -391,7 +442,8 @@ impl Laid {
                 if line.rows.get(row + 1).is_some_and(|r| r.glyph == n) {
                     row += 1;
                 }
-                let index = base + g.byte as u32;
+                let byte = if original.is_some() && g.byte + "…".len() == line.len() { g.byte.saturating_sub(1) } else { g.byte };
+                let index = base + byte as u32;
                 while index >= end && k + 1 < inks.len() {
                     k += 1;
                     end += inks[k].0;
@@ -401,7 +453,7 @@ impl Laid {
                 each(At { x, y, font: l.font_of(g), glyph: g.glyph, emoji: g.emoji, ink: inks.get(k).map_or(Ink::NONE, |x| x.1) });
             }
             top += lh * rows.len() as f32;
-            base += line.len() as u32 + 1;
+            base += original.unwrap_or(line.len() as u32) + 1;
         }
     }
 
@@ -417,10 +469,11 @@ impl Laid {
         let fine = matches!(zoom, GlyphZoom::Fine { .. });
         let left = self.left.get();
         let key = (g.generation(), scale.to_bits(), phased, if laddered { u64::from(rung.to_bits()) | u64::from(home) << 32 | u64::from(fine) << 33 } else { 0 }, left.to_bits());
-        if let Some(r) = &*self.run.borrow()
-            && r.key == key
-        {
-            return r.clone();
+        let mut prefetch = true;
+        if let Some(r) = &*self.run.borrow() {
+            if r.key == key { return r.clone(); }
+            // 只改变滑动进度时，字形已取过。个别新相位由 tile 按需补齐。
+            prefetch = (r.key.0, r.key.1, r.key.2, r.key.3) != (key.0, key.1, key.2, key.3);
         }
         // 档与此刻之比：位图上一个纹素在屏幕上占几个设备像素
         let r = scale / rung;
@@ -462,7 +515,7 @@ impl Laid {
             want.push((p, (floor, row_of(oy)), ink, at.emoji, fade));
         };
         self.glided(t, inks, width, left, &mut each);
-        if want.len() >= 2 {
+        if prefetch && want.len() >= 2 {
             let keys: Vec<GlyphKey> = want.iter().map(|w| w.0).collect();
             g.prefetch(&keys);
         }
@@ -486,8 +539,7 @@ impl Laid {
                 continue;
             }
             let four = p.sub_y == SUBPIXEL_STEPS && !k.color;
-            let phases = u32::from(SUBPIXEL_STEPS);
-            let h = if four { (k.h + phases - 1).div_ceil(phases) } else { k.h };
+            let h = if four { crate::typeset::phased_height(k.h) } else { k.h };
             insts.push(FlatInst { rect: [x + k.left as f32, y - k.top as f32, k.w as f32, h as f32], uv, node: 0, style: style | if four { PHASED } else { 0 } });
         }
         fades.resize(if fades.is_empty() { 0 } else { insts.len() }, u8::MAX);

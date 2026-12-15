@@ -147,7 +147,6 @@ impl TextBlock {
     /// 落在 [see_top, see_bottom] 里的各行的字形逐个交给 each；先画它们的底色、下划线、删除线
     fn glyphs_in(&self, see_top: Px, see_bottom: Px, origin: Point<Px>, line_height: Px, pane: &mut Pane, mut each: impl FnMut(&mut Pane, GlyphAt)) {
         let l = &self.shape;
-        let rows = self.spans();
         let baseline = (line_height - l.ascent - l.descent) * 0.5 + l.ascent;
         // 行内底色、下划线、删除线：按装饰段与折行求出各段的 x 范围
         let has_deco = self.inks.iter().any(|r| !r.deco.is_none());
@@ -163,9 +162,12 @@ impl TextBlock {
                     continue;
                 }
                 for (i, x0, x1) in self.range_rects(a, b) {
+                    let top = origin.y + line_height * i as f32;
+                    if top > see_bottom || top + line_height < see_top {
+                        continue;
+                    }
                     let x0 = origin.x + x0;
                     let x1 = origin.x + x1;
-                    let top = origin.y + line_height * i as f32;
                     if let Some(bg) = run.deco.back {
                         pane.draw_slab(Slab::new(pane.snap_rect(Rect::spanning(Point::new(x0, top), Point::new(x1, top + line_height)))).fill(bg));
                     }
@@ -203,7 +205,7 @@ impl TextBlock {
             if top + line_height < see_top {
                 continue;
             }
-            let x = origin.x + self.visual_x(k).unwrap_or(g.at.x - rows[row].0);
+            let x = origin.x + self.visual_x(k).unwrap_or(g.at.x - self.rows[row].x);
             let at = Point::new(x, top + baseline + g.at.y);
             each(pane, GlyphAt { at, font_id: l.font_of(g), id: g.glyph, font_size: l.size, emoji: g.emoji, color });
         }

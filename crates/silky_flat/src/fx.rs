@@ -20,6 +20,23 @@ pub fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// 点选时先缩进去，再弹回。尾段把剩下的振幅平滑减到零，宽的亮条也不会在最后一帧跳回原宽。
+pub fn press_bounce(t: f32) -> Option<f32> {
+    const IN: f32 = 0.1;
+    const DEPTH: f32 = 0.08;
+    const END: f32 = 0.59;
+    const TAIL: f32 = 0.12;
+
+    if !t.is_finite() || t >= END {
+        return None;
+    }
+    if t < IN {
+        return Some(1.0 - DEPTH * crate::rise::smootherstep(t / IN));
+    }
+    let (offset, _) = crate::spring::respond(-DEPTH, 0.0, 20.0, 0.4, t - IN);
+    Some(1.0 + offset * crate::rise::smootherstep((END - t) / TAIL))
+}
+
 /// 0..1 的进度：retarget 指向 0 或 1，value 按时间求值。中途反向时速度连续（见 ease.rs 的 Track）：
 /// 按下又马上松开时按下的样式先顺着走到头再退回去，不是在半路硬折回来
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +113,17 @@ pub fn mix_color(a: Hsl, b: Hsl, k: f32) -> Hsl {
 mod tests {
     use super::*;
     use crate::color::hsl;
+
+    #[test]
+    fn press_bounce_dips_overshoots_and_lands_smoothly() {
+        assert_eq!(press_bounce(0.0), Some(1.0));
+        assert!(press_bounce(0.1).unwrap() < 0.93);
+        let peak = (0..60).filter_map(|i| press_bounce(0.1 + i as f32 / 120.0)).fold(0.0_f32, f32::max);
+        assert!((1.0..1.04).contains(&peak));
+        assert!((press_bounce(0.585).unwrap() - 1.0).abs() < 1e-5);
+        assert_eq!(press_bounce(0.59), None);
+        assert_eq!(press_bounce(f32::NAN), None);
+    }
 
     #[test]
     fn fade_reverses_from_current_value() {

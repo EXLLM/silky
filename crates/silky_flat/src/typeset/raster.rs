@@ -47,6 +47,11 @@ pub(crate) fn fine_glyph(font: FontId, glyph: GlyphId, size_bits: u32, x: f32, y
 /// GlyphKey::subpixel_y：竖直的各个亚像素位置合成一张高 SUBPIXEL_STEPS 倍的位图
 pub(crate) const ALL_PHASES: u8 = SUBPIXEL_STEPS;
 
+/// 相位在最后 1/4 像素内还要插到下一整行，给移入的底边留足一行。
+pub(crate) fn phased_height(rows: u32) -> u32 {
+    rows.div_ceil(u32::from(ALL_PHASES)) + 1
+}
+
 /// 水平亚像素的档数（1/4 像素）
 pub const SUBPIXEL_STEPS: u8 = 4;
 
@@ -143,21 +148,30 @@ impl HintEngine {
 /// 同一字号的字都用它
 #[derive(Default)]
 pub(super) struct HinterCache {
+    order: std::collections::VecDeque<(FontId, u32)>,
     pub(super) instances: crate::fast_hash::FastMap<(FontId, u32), Option<HintingInstance>>,
     /// 每个字体一份：选哪套对齐、自动对齐要的字形分类（哪个字形属于哪种文字，扫一遍字符表）
     pub(super) engines: crate::fast_hash::FastMap<FontId, HintEngine>,
 }
 
-/// 实例最多留这么多（字体 × 字号）：界面上同时在用的远少于此，满了全部清掉重建
+/// 实例最多留这么多（字体 × 字号）：界面上同时在用的远少于此，满了逐个替换
 pub(super) const HINTER_KEEP: usize = 64;
 
 impl HinterCache {
     pub(super) fn get(&mut self, id: FontId, location: &Location, outlines: &OutlineGlyphCollection, size: f32) -> Option<&HintingInstance> {
         let key = (id, size.to_bits());
-        if !self.instances.contains_key(&key) {
-            if self.instances.len() >= HINTER_KEEP {
-                self.instances.clear();
+        if self.instances.contains_key(&key) {
+            if self.order.back() != Some(&key) {
+                if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(key);
             }
+        } else {
+            if self.instances.len() >= HINTER_KEEP && let Some(old) = self.order.pop_front() {
+                self.instances.remove(&old);
+            }
+            self.order.push_back(key);
             let light = Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true };
             let options = match self.engines.entry(id).or_insert_with(|| HintEngine::of(outlines)) {
                 HintEngine::Auto(styles) => HintingOptions { engine: Engine::Auto(Some(styles.clone())), target: light },

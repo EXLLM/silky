@@ -1,6 +1,6 @@
 //! RiseCache：各片文字共享的入场时刻、接力与退场标记；比较字符串的小工具。
 
-use crate::{Typeface, Px, Str};
+use crate::{Point, Typeface, Px, Str};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,6 +56,7 @@ impl RiseCache {
     pub(super) fn layout_for(
         &self,
         text: &Str,
+        frozen: bool,
         font: &Typeface,
         font_size: Px,
         line_height: Px,
@@ -64,7 +65,8 @@ impl RiseCache {
         let guard = self.0.try_borrow().ok()?;
         let s = guard.as_ref()?;
         let k = s.key.as_ref()?;
-        let same = shared_str_eq(&s.text, text)
+        // 流式文本只比共享切片，避免每次探测宽度都比较整段正文。
+        let same = (std::ptr::eq(s.text.as_str(), text.as_str()) || frozen && shared_str_eq(&s.text, text))
             && k.font_size == font_size
             && k.line_height == line_height
             && k.font == *font
@@ -72,33 +74,11 @@ impl RiseCache {
         if same { s.layout.clone() } else { None }
     }
 
-    /// 光标的视觉位置候选：见 follow_chain，进度已换算为此刻的水平位移。
-    /// 调用方取与首项同一行的各项中视觉最靠右者——正在滑入的字从左侧出发，
-    /// 连续快速输入时新字的起点常落在上一个字此刻位置的左边，取最右者保证光标只前进、不回跳。
-    /// 只在本帧 RiseText 摆好之后调用（绘制阶段），此时缓存的文本与调度表已是最新
-    pub fn caret_follow(&self, cursor: usize, now: f64, font_size: Px) -> Option<SmallVec<[(usize, Px); 16]>> {
+    /// 光标的视觉位置：在本帧 RiseText 摆好后，取与入场文字同一套跟随位置。
+    pub(crate) fn caret_follow(&self, cursor: usize, now: f64, font_size: Px) -> Option<(Point<f32>, f32)> {
         let guard = self.0.try_borrow().ok()?;
         let s = guard.as_ref()?;
-        let layout = s.layout.as_ref()?;
-        let elapsed = now - s.start;
-        if layout.settled_at(elapsed) {
-            return None;
-        }
-        let st = &*s.style;
-        if st.cfg.instant_enter {
-            return None;
-        }
-        let chain = follow_chain(s.text.as_ref(), cursor, &s.schedule.times, elapsed, st)?;
-        let shift = st.cfg.shift_em * font_size.as_f32();
-        Some(
-            chain
-                .into_iter()
-                .map(|(at, p)| {
-                    let e = if p >= st.cutoff { 1.0 } else { st.lut.eval(p) };
-                    (at, Px(shift * (1.0 - e)))
-                })
-                .collect(),
-        )
+        follow_position(s, cursor, now - s.start, font_size)
     }
 
     /// 各可见字素（按序号）此刻的入场形态：(水平位移 px, 不透明度)，与 RiseText 绘制时同一套曲线。
@@ -269,7 +249,12 @@ impl RiseCache {
                 k += 1;
             }
             if changed {
-                s.key = None;
+                if let Some(layout) = s.layout.as_mut().and_then(Rc::get_mut).filter(|l| l.animated) {
+                    layout.retime(&s.schedule, &s.style, now - start);
+                } else {
+                    // 还有旧帧在用这份布局时，不改它的时间表。
+                    s.key = None;
+                }
             }
         }
     }
@@ -292,6 +277,14 @@ impl RiseCache {
         })
     }
 
+    /// 组字前插时，末尾旧字的时刻不能代表光标前的拼音已经落定。
+    pub(crate) fn composing_before_text(&self, now: f64) -> bool {
+        let Ok(guard) = self.0.try_borrow() else { return false };
+        guard.as_ref().is_some_and(|s| {
+            s.composing && s.insertion_end.is_some() && s.layout.as_ref().is_some_and(|l| !l.settled_at(now - s.start))
+        })
+    }
+
     /// 入场动画已全部结束时丢弃排版（整形结果、字形、槽位），只保留起始时刻与调度表。
     /// 再次绘制时按调度表重建，所有行都判定为已完成，不会重播动画
     pub fn release_if_idle(&self, now: f64) {
@@ -303,6 +296,30 @@ impl RiseCache {
             s.key = None;
         }
     }
+}
+
+/// 取同一视觉行上已出发文字的最右缘。快速连打时，新字的起点可能落在上一个字后面。
+pub(super) fn follow_position(s: &RiseState, anchor: usize, elapsed: f64, font_size: Px) -> Option<(Point<f32>, f32)> {
+    let layout = s.layout.as_ref()?;
+    let st = &*s.style;
+    if layout.settled_at(elapsed) || st.cfg.instant_enter {
+        return None;
+    }
+    let chain = follow_chain(s.text.as_ref(), anchor, &s.schedule.times, elapsed, st)?;
+    let lh = s.key.as_ref()?.line_height;
+    let &(first, _) = chain.first()?;
+    let (x0, row) = layout.position_of(first, lh)?;
+    let shift = st.cfg.shift_em * font_size.as_f32();
+    let mut right = f32::NEG_INFINITY;
+    for (at, p) in chain {
+        let (x, y) = layout.position_of(at, lh)?;
+        if y != row {
+            break;
+        }
+        let left = if p >= st.cutoff { 0.0 } else { 1.0 - st.lut.eval(p) };
+        right = right.max(x.0 + shift * left);
+    }
+    Some((Point::new(x0.0, row.0), right))
 }
 
 #[inline]

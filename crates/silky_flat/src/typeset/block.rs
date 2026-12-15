@@ -28,14 +28,31 @@ impl TextBlock {
     /// 同 new，折行与双向重排的结果优先取上次算好的
     pub(super) fn wrapped(layout: Arc<LineShape>, wrap_width: Option<Px>, text: Str, inks: InkRuns) -> Self {
         let width = wrap_width.filter(|w| layout.width > *w);
-        let bits = width.map_or(u32::MAX, |w| w.0.to_bits());
-        let hit = layout.wraps.0.lock().iter().find(|w| w.width == bits).cloned();
+        if width.is_none() && layout.clusters.is_empty() && !text.contains('\n') {
+            return Self {
+                shape: layout,
+                rows: smallvec::smallvec![RowStart::default()],
+                width: wrap_width,
+                text,
+                inks,
+                visual: None,
+                block_offset: Px(0.0),
+            };
+        }
+        let bits = width.map_or(u32::MAX, |w| (w.0 * 1000.0).round().to_bits());
+        let hit = {
+            let mut memo = layout.wraps.0.lock();
+            memo.iter().position(|w| w.width == bits).map(|i| {
+                memo[i..].rotate_left(1);
+                memo.last().unwrap().clone()
+            })
+        };
         let w = hit.unwrap_or_else(|| {
             let rows = width.map_or_else(|| smallvec::smallvec![RowStart::default()], |w| wrap(&layout, &text, w));
             let visual = VisualLines::new(&layout, &rows, &text);
             let w = Wrapped { width: bits, rows, visual };
             let mut memo = layout.wraps.0.lock();
-            if memo.len() == memo.inline_size() {
+            if memo.len() == 4 {
                 memo.remove(0);
             }
             memo.push(w.clone());
@@ -49,16 +66,15 @@ impl TextBlock {
     pub fn min_content_width(&self) -> Px {
         let l = &self.shape;
         let text = self.text.as_ref();
-        let mut breaks = vec![false; text.len() + 1];
-        for (i, _) in unicode_linebreak::linebreaks(text) {
-            if i < breaks.len() {
-                breaks[i] = true;
-            }
-        }
+        let mut lb = unicode_linebreak::linebreaks(text);
+        let mut next_break = lb.next().map(|(p, _)| p);
         let flat = &l.stamps;
         let (mut widest, mut start, mut ink_end) = (Px(0.0), None::<Px>, Px(0.0));
         for (k, g) in flat.iter().enumerate() {
-            if k > 0 && breaks.get(g.byte).copied().unwrap_or(false)
+            while next_break.is_some_and(|b| b < g.byte) {
+                next_break = lb.next().map(|(p, _)| p);
+            }
+            if k > 0 && next_break == Some(g.byte)
                 && let Some(s) = start.take()
             {
                 widest = widest.max(ink_end - s);
@@ -150,7 +166,12 @@ impl TextBlock {
         if let Some(v) = &self.visual {
             return Size::new(v.width, height);
         }
-        let w = self.spans().iter().fold(Px(0.0), |w, &(sx, ex, _, _)| w.max(ex - sx));
+        let l = &self.shape;
+        let mut w = Px(0.0);
+        for (i, r) in self.rows.iter().enumerate() {
+            let next = self.rows.get(i + 1).map(|n| n.x).unwrap_or(l.width);
+            w = w.max(next - r.x);
+        }
         Size::new(w, height)
     }
 

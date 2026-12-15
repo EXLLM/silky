@@ -344,7 +344,7 @@ impl GlassPage {
         let focus = FocusKey::new();
         let inner = FocusKey::new();
         let ts = fx.typesetter().clone();
-        let flat = widgets::page(ui_family.clone(), view, &ts);
+        let flat = widgets::settings_page(ui_family.clone(), view, &ts);
         let fonts = SceneFonts::pick(&ts);
         flat.stepping(step);
         // 键盘归这一页（Esc 由根视图收起）：页面里没有要接的按键
@@ -423,16 +423,16 @@ impl GlassPage {
     }
 
     /// 拖动滑块：按轨道上的位置定值（d.at 是轨道内的比例）
-    fn drag_slider(&mut self, i: usize, d: Drag, store: &mut Store) {
+    fn drag_slider(&mut self, i: usize, d: Drag, store: &mut Store, fx: &Fx<World>) {
         self.drag = (d.phase != DragPhase::End).then_some(Held::Slider(i));
-        if d.phase != DragPhase::End {
+        World::drag_appearance(store, fx, d.phase, |st| &mut st.glass, |g| {
             let s = &SLIDERS[i];
             let v = snap(s.range.0 + (s.range.1 - s.range.0) * d.at.x.clamp(0.0, 1.0), s);
             let at = self.open.unwrap_or(Surface::Panel);
-            if ((s.get)(&store.settings.glass, at) - v).abs() > f32::EPSILON {
-                Self::update_glass(store, |g| (s.set)(g, at, v));
+            if ((s.get)(g, at) - v).abs() > f32::EPSILON {
+                (s.set)(g, at, v);
             }
-        }
+        });
     }
 
     /// 拖动玻璃：按下时抓住的那一块（离中心的偏移不变），光标滑出它也跟手。整块留在舞台里。
@@ -615,6 +615,8 @@ fn view(world: &World, ui: &mut Ui<World>) {
                     let cursor = if held { CursorKind::Grabbing } else { CursorKind::Grab };
                     let st = ui.styled(row().abs(f32::from(b.x), f32::from(b.y)).size(f32::from(b.width), f32::from(b.height)).center().middle().cursor(cursor));
                     ui.node(st, 10 + i as u64, |ui| {
+                        // 只在玻璃块上接管触摸，竖着拖也跟手，面板仍可滚动。
+                        ui.holds();
                         if i == LIQUID_SHAPES {
                             ui.text_ink(&PLAIN, &HANDLE_TEXT, tr("毛玻璃"), ink2);
                         }
@@ -970,7 +972,7 @@ fn slider(p: &GlassPage, g: &GlassSettings, at: Surface, kit: &Kit, ui: &mut Ui<
         id: 0x1_0000 | i as u64,
         label: tr(s.label), value: &value, at: k, held: matches!(p.drag, Some(Held::Slider(d)) if d == i), glass: kit.control_glass() };
     ui.node(&DIMMED[usize::from(dim)], i as u64, |ui| {
-        kit.slider(ui, i as u64, &slide, |ui| groove(ui, k), move |w, _, d| w.glass_page.drag_slider(i, d, &mut w.store));
+        kit.slider(ui, i as u64, &slide, |ui| groove(ui, k), move |w, fx, d| w.glass_page.drag_slider(i, d, &mut w.store, fx));
     });
 }
 

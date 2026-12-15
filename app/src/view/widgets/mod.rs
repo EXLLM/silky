@@ -7,7 +7,7 @@ pub(in crate::view) mod kit;
 pub(in crate::view) mod knob;
 pub(in crate::view) mod page;
 
-pub(in crate::view) use page::{block, page};
+pub(in crate::view) use page::{block, page, settings_page};
 
 pub(super) mod blur;
 pub(super) mod caret;

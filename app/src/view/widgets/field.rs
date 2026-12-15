@@ -97,7 +97,7 @@ impl Kit {
                 ui.draw(&COVER, 0, move |d, w| paint_glass_fill(w, g, d.bounds, RADIUS));
             }
             if page.input_glow {
-                ui.leaf(&RING[usize::from(focused)], 1);
+                ui.leaf(&RING[usize::from(focused || page.input_glow_always)], 1);
             }
             let show = ui.edit(&AREA, 2, e, hint, &spec, get, on);
             if !e.is_secret() {

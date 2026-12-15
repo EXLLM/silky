@@ -55,7 +55,7 @@ impl Present {
         });
         let wipe_color = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wipe_color"),
-            size: 16,
+            size: (super::damage::LIMIT * 16) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -63,8 +63,8 @@ impl Present {
             label: Some("wipe_layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(16) },
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new((super::damage::LIMIT * 16) as u64) },
                 count: None,
             }],
         });
@@ -81,7 +81,7 @@ impl Present {
         let wipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("wipe"),
             layout: Some(&wipe_pipeline_layout),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_wipe"), buffers: &[], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_wipe"),
@@ -98,16 +98,27 @@ impl Present {
     }
 
     /// 把绑着的裁切矩形里刷成底色
-    pub(super) fn wipe(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, clear: crate::Srgba) {
-        queue.write_buffer(&self.wipe_color, 0, bytemuck::cast_slice(&[clear.r, clear.g, clear.b, clear.a]));
+    pub(super) fn prepare_wipe(&self, queue: &wgpu::Queue, regions: &[super::damage::Region], clear: crate::Srgba) {
+        // 同一趟的所有颜色一次上传，避免后一次 write_buffer 覆盖前一次。
+        let mut colors = [[clear.r, clear.g, clear.b, clear.a]; super::damage::LIMIT];
+        for (color, region) in colors.iter_mut().zip(regions) {
+            if let Some(solid) = region.solid {
+                *color = solid;
+            }
+        }
+        queue.write_buffer(&self.wipe_color, 0, bytemuck::cast_slice(&colors[..regions.len()]));
+    }
+
+    pub(super) fn wipe(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32) {
         pass.set_pipeline(&self.wipe);
         pass.set_bind_group(0, &self.wipe_group, &[]);
-        pass.draw(0..4, 0..1);
+        pass.draw(0..4, slot..slot + 1);
     }
 
     /// 把目标此刻的样子存进存档
-    pub(super) fn save(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn save(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, damage: Option<[u32; 4]>) {
         let Some((target, ..)) = &self.target else { return };
+        let first = self.saved.is_none();
         let saved = self.saved.get_or_insert_with(|| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("float_saved"),
@@ -120,7 +131,20 @@ impl Present {
                 view_formats: &[],
             })
         });
-        encoder.copy_texture_to_texture(target.as_image_copy(), saved.as_image_copy(), target.size());
+        match damage.filter(|_| !first) {
+            Some([x, y, w, h]) if w > 0 && h > 0 => {
+                let origin = wgpu::Origin3d { x, y, z: 0 };
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: target, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: saved, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+            }
+            Some(_) => {}
+            None => {
+                encoder.copy_texture_to_texture(target.as_image_copy(), saved.as_image_copy(), target.size());
+            }
+        }
     }
 
     /// 目标的这一块换回存档里的样子
@@ -167,7 +191,7 @@ impl Present {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }), store: wgpu::StoreOp::Store },
                 depth_slice: None,
             })],
             ..Default::default()

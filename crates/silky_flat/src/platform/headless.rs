@@ -264,6 +264,11 @@ impl Headless {
         self.frame();
     }
 
+    /// 与移动端按下时一样，检查触点是否直接开始按住拖动。
+    pub fn touch_holds(&self, at: Point<Px>) -> bool {
+        self.state.with_handler(|h| h.touch_holds(at)).unwrap_or(false)
+    }
+
     pub fn input(&self, event: RawInput) {
         self.state.with_handler(|h| h.input(event));
     }
@@ -414,7 +419,47 @@ impl Headless {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Timer, wall_now};
+    use crate::{FlatView, Ink, Screen, Skin, Timer, Type, Ui, block, col, hex_rgb, ty, wall_now};
+
+    #[test]
+    fn surface_rebuild_repaints_retained_glyphs() -> Result<()> {
+        fn page(added: &bool, ui: &mut Ui<bool>) {
+            static PAGE: Skin = col().full();
+            static LABEL: Skin = block();
+            static TEXT: Type = ty(24.0, Ink(1));
+            ui.node(&PAGE, 0, |ui| {
+                ui.node(&LABEL, 1, |ui| ui.text(&LABEL, &TEXT, "Preset import settings"));
+                if *added {
+                    ui.node(&LABEL, 2, |ui| ui.text(&LABEL, &TEXT, "WWW zzz KGP 79042"));
+                }
+            });
+        }
+
+        let _gpu = crate::check::gpu();
+        let h = Headless::launch(Size::new(Px(340.0), Px(120.0)), 2.0, Duration::from_millis(16), |rt| {
+            rt.open(PaneOptions::default(), |fx| {
+                let table = FlatView::filling(fx.typesetter(), |e, _: &bool| e.set_palette(&[hex_rgb(0x00ff00).into()]), page);
+                (false, Screen::new(table))
+            }).expect("离屏窗口");
+        });
+        let first_label = || {
+            let (width, _, mut pixels) = h.screenshot()?;
+            pixels.truncate(width as usize * 4 * 52);
+            Ok::<_, anyhow::Error>(pixels)
+        };
+        h.force_frame();
+        let before = first_label()?;
+        assert!(before.chunks_exact(4).any(|p| p[1] > p[0] && p[1] > p[2]), "首行文字应可见");
+
+        h.state.with_handler(|events| events.surface_changed()).expect("窗口事件处理器");
+        h.force_frame();
+        assert!(first_label()? == before, "重建表面后首行文字应保持一致");
+
+        h.act(|added: &mut bool, _| *added = true);
+        h.force_frame();
+        assert!(first_label()? == before, "上传新字形后首行文字应保持一致");
+        Ok(())
+    }
 
     #[test]
     fn virtual_time_runs_timers_without_requesting_frames() {

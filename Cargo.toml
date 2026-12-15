@@ -13,7 +13,7 @@ exclude = ["target", "silky-ai-hd", "legacy"]
 [workspace.package]
 license = "Apache-2.0"
 repository = "https://github.com/EXLLM/silky"
-authors = ["Silky Project Contributors"]
+authors = ["EXLLM"]
 
 [profile.dev]
 split-debuginfo = "unpacked"

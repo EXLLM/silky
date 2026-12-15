@@ -343,7 +343,8 @@ impl SettingsPanel {
         let gen_ui = super::gen_settings::GenUi::new(s);
 
         let ts = fx.typesetter().clone();
-        let flat = widgets::page(ui_family, drawer, &ts);
+        let flat = widgets::settings_page(ui_family, drawer, &ts);
+        flat.prepare_visible_text_only();
         flat.stepping(step);
         Self {
             resets: super::reset_act::Resets::default(),
@@ -593,7 +594,7 @@ impl SettingsPanel {
         self.shown_before = None;
         self.debounce = None;
         self.url_dirty = false;
-        let s = store.settings.clone();
+        let s = &store.settings;
         if !s.configured() {
             self.fetch = Fetch::Idle;
             self.fetch_task = None;

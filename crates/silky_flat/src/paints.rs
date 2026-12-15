@@ -14,6 +14,7 @@ enum Src {
     Box(Paint),
     Shadow(Shadow, f32),
     Ink(Ink),
+    Faded(Ink, u8),
     /// 某个节点自己的（由它自己写）
     Own,
 }
@@ -21,7 +22,9 @@ enum Src {
 pub(crate) struct Paints {
     src: Vec<Src>,
     boxes: FastMap<[u32; 8], u32>,
+    shadows: FastMap<[u32; 6], u32>,
     inks: FastMap<u16, u32>,
+    faded: FastMap<(u16, u8), u32>,
     free: FastMap<u32, Vec<u32>>,
 }
 
@@ -73,7 +76,7 @@ impl Paints {
         table.clear();
         table.push(bytemuck::Zeroable::zeroed());
         table.push(FlatPaint { fill: [1.0; 4], ..bytemuck::Zeroable::zeroed() });
-        Self { src: vec![Src::None, Src::None], boxes: FastMap::default(), inks: FastMap::default(), free: FastMap::default() }
+        Self { src: vec![Src::None, Src::None], boxes: FastMap::default(), shadows: FastMap::default(), inks: FastMap::default(), faded: FastMap::default(), free: FastMap::default() }
     }
 
     fn push(&mut self, layer: &mut FlatLayer, src: Src, p: FlatPaint) -> u32 {
@@ -107,12 +110,20 @@ impl Paints {
     }
 
     pub fn of_shadow(&mut self, layer: &mut FlatLayer, palette: &[Hsl], s: &Shadow, radius: f32, scale: f32) -> u32 {
-        // 阴影没几种，直接找
-        let src = Src::Shadow(*s, radius);
-        if let Some(i) = self.src.iter().position(|x| *x == src) {
-            return i as u32;
+        let key = [
+            u32::from(s.ink.0) | (u32::from(s.outer) << 16),
+            s.dx.to_bits(),
+            s.dy.to_bits(),
+            s.blur.to_bits(),
+            s.spread.to_bits(),
+            radius.to_bits(),
+        ];
+        if let Some(&i) = self.shadows.get(&key) {
+            return i;
         }
-        self.push(layer, src, shadow_entry(s, radius, color(palette, s.ink), scale))
+        let i = self.push(layer, Src::Shadow(*s, radius), shadow_entry(s, radius, color(palette, s.ink), scale));
+        self.shadows.insert(key, i);
+        i
     }
 
     pub fn of_ink(&mut self, layer: &mut FlatLayer, palette: &[Hsl], ink: Ink) -> u32 {
@@ -121,6 +132,18 @@ impl Paints {
         }
         let i = self.push(layer, Src::Ink(ink), ink_entry(color(palette, ink)));
         self.inks.insert(ink.0, i);
+        i
+    }
+
+    pub fn of_faded(&mut self, layer: &mut FlatLayer, palette: &[Hsl], ink: Ink, alpha: u8) -> u32 {
+        let q = alpha >> 3;
+        if let Some(&i) = self.faded.get(&(ink.0, q)) {
+            return i;
+        }
+        let c = if ink.0 == 0 { Hsl { l: 1.0, ..Hsl::BLACK } } else { color(palette, ink) };
+        let scale = f32::from(q * 8 + (q >> 2)) / 255.0;
+        let i = self.push(layer, Src::Faded(ink, q), ink_entry(Hsl { a: c.a * scale, ..c }));
+        self.faded.insert((ink.0, q), i);
         i
     }
 
@@ -150,7 +173,9 @@ impl Paints {
             }
         }
         self.boxes.clear();
+        self.shadows.clear();
         self.inks.clear();
+        self.faded.clear();
     }
 
     /// 换了主题、换了缩放：除了各节点自己的，全部重算
@@ -161,6 +186,11 @@ impl Paints {
                 Src::Box(p) => *e = box_entry(p, &look(palette, p, Ink::NONE), scale),
                 Src::Shadow(s, r) => *e = shadow_entry(s, *r, color(palette, s.ink), scale),
                 Src::Ink(i) => *e = ink_entry(color(palette, *i)),
+                Src::Faded(i, q) => {
+                    let c = if i.0 == 0 { Hsl { l: 1.0, ..Hsl::BLACK } } else { color(palette, *i) };
+                    let s = f32::from(q * 8 + (q >> 2)) / 255.0;
+                    *e = ink_entry(Hsl { a: c.a * s, ..c });
+                }
             }
         }
     }

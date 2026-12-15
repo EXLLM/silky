@@ -107,15 +107,18 @@ impl<A: 'static> FlatView<A> {
         // 一直在编辑的：失焦只是不亮着
         let stays = self.resident.get().is_some();
         let mut ended = false;
-        if TOUCH {
-            // 输入法关闭会话时发来的结束组字落空，预编辑会一直留着（按键被拦、内容也没有保存）
-            self.with(w, |e, _| {
-                if e.preedit.is_some() {
-                    e.unmark();
+        // 桌面不把失焦当作提交。原组字区变成普通选区，另一张表接手同一
+        // Edit 时，接下来的提交仍能替换它；若没有后续事件，按键也不再被拦。
+        self.with(w, |e, _| {
+            if let Some(range) = e.preedit.clone() {
+                e.unmark();
+                if TOUCH {
                     ended = e.take_news();
+                } else {
+                    e.set_selection_chars(range.start, range.end);
                 }
-            });
-        }
+            }
+        });
         let change = ended.then(|| self.engine_ref().edit_fire(On::Change)).flatten();
         let blur = self.engine_ref().edit_fire(On::Blur);
         self.selecting.set(false);
@@ -236,8 +239,9 @@ impl<A: 'static> FlatView<A> {
         let ts = fx.typesetter().clone();
         let state = self.with(w, |e, s| {
             let up = matches!(ks.key.as_str(), "up" | "down");
+            let lr = matches!(ks.key.as_str(), "left" | "right");
             let rows = (up && e.many() && s.fresh(e)).then(|| s.shaped(&ts));
-            (e.preedit.is_some(), e.masked(), s.rtl_at(e.cursor, &ts), e.many(), s.look.send, rows, e.is_fixed())
+            (e.preedit.is_some(), e.masked(), lr && s.rtl_at(e.cursor, &ts), e.many(), s.look.send, rows, e.is_fixed())
         });
         let Some((composing, masked, rtl, many, send, rows, fixed)) = state else { return false };
         if composing {
@@ -471,6 +475,9 @@ impl<A: 'static> ImeTarget for Input<'_, A> {
     }
     fn apply(&mut self, edit: ImeEdit<'_>) {
         self.edit(|v, w, fx| v.ime_apply(edit, w, fx))
+    }
+    fn text_key(&mut self) -> Option<(u64, u64, bool)> {
+        self.look(|v, w, _| v.with(w, |e, _| (e.id(), e.text_version, e.is_secret())))
     }
 }
 

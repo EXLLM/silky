@@ -405,7 +405,6 @@ impl Pane {
                 };
             }
         }
-        let clip = self.device_clip();
         // 粗略剔除：字号范围以外的不必栅格化
         let fs = glyph.size.0 * self.scale;
         if !Self::visible(
@@ -417,12 +416,13 @@ impl Pane {
         ) {
             return;
         }
+        let clip = self.device_clip();
         let Some(t) = self.atlas.glyph(&p, &self.typeset) else {
             return;
         };
         let phased = p.sub_y == ALL_PHASES && !t.color;
         let h = if phased {
-            (t.h + u32::from(ALL_PHASES) - 1).div_ceil(u32::from(ALL_PHASES))
+            crate::typeset::phased_height(t.h)
         } else {
             t.h
         };
@@ -479,7 +479,6 @@ impl Pane {
             return self.draw_scaled_glyph(l, &glyph);
         }
         let (p, ix, iy) = self.glyph_params(origin, &glyph);
-        let clip = self.device_clip();
         let fs = glyph.size.0 * self.scale;
         if !Self::visible(
             &self.device_cull(),
@@ -490,6 +489,7 @@ impl Pane {
         ) {
             return;
         }
+        let clip = self.device_clip();
         let Some(t) = self.atlas.glyph(&p, &self.typeset) else {
             return;
         };
@@ -740,6 +740,13 @@ impl Pane {
         self.push_blur(sprite, c, blur, BlurSource::Image(image));
     }
 
+    /// 在当前设备倍率下编译并提交路径。保留返回值即可对同一帧做局部命中。
+    pub fn draw_geometry(&mut self, geometry: &mut PathGeometry, space: &PathSpace, color: impl Into<Hsl>) -> anyhow::Result<PlacedPath> {
+        let placed = geometry.prepare(space, f64::from(self.scale))?;
+        self.draw_path_at(placed.path(), placed.offset(), color);
+        Ok(placed)
+    }
+
     pub fn draw_path(&mut self, path: Path, color: impl Into<Hsl>) {
         self.draw_path_at(&path, Point::new(Px(0.0), Px(0.0)), color);
     }
@@ -771,6 +778,7 @@ impl Pane {
             AuxTexture::PathAtlas,
         );
         self.scene().paths.push(PathItem {
+            hash: path.hash,
             edges: path.edges.clone(),
             origin: [offset.x.0, offset.y.0],
             scale: s,

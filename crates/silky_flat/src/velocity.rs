@@ -182,23 +182,28 @@ impl VelocityTracker {
         let (tn, xn) = (self.t[last], self.x[last]);
         let (first, n) = self.pane();
         // 拟合用的：最近 RESAMPLE_FIT 秒里的（停顿之前的不算）
-        let fit: Vec<(f64, f64)> = (first..first + n)
-            .map(|k| self.idx(k))
-            .filter(|&i| tn - self.t[i] <= RESAMPLE_FIT)
-            .map(|i| (self.t[i] - tn, f64::from(self.x[i])))
-            .collect();
-        if fit.len() < 2 {
+        // 时间有序，拟合窗口是环形缓冲区的后缀。两遍直接读取，不分配临时 Vec。
+        let end = first + n;
+        let mut begin = end - 1;
+        while begin > first && tn - self.t[self.idx(begin - 1)] <= RESAMPLE_FIT {
+            begin -= 1;
+        }
+        let count = end - begin;
+        if count < 2 {
             return Some(xn);
         }
-        // 事件的间隔：最近几个的平均
-        let recent = &fit[fit.len().saturating_sub(5)..];
-        let gap = -recent[0].0 / (recent.len() - 1) as f64;
+        let fit = (begin..end).map(|k| {
+            let i = self.idx(k);
+            (self.t[i] - tn, f64::from(self.x[i]))
+        });
+        let gaps = (count - 1).min(4);
+        let gap = (tn - self.t[self.idx(end - 1 - gaps)]) / gaps as f64;
         let now = if at >= o { at.duration_since(o).as_secs_f64() } else { -o.duration_since(at).as_secs_f64() };
         let h = (now - tn - 0.5 * gap).clamp(-RESAMPLE_FIT, 0.5 * gap);
-        let m = fit.len() as f64;
-        let (st, sx) = fit.iter().fold((0.0, 0.0), |(a, b), &(t, x)| (a + t, b + x));
+        let m = count as f64;
+        let (st, sx) = fit.clone().fold((0.0, 0.0), |(a, b), (t, x)| (a + t, b + x));
         let (mt, mx) = (st / m, sx / m);
-        let (stt, stx) = fit.iter().fold((0.0, 0.0), |(a, b), &(t, x)| (a + (t - mt) * (t - mt), b + (t - mt) * (x - mx)));
+        let (stt, stx) = fit.clone().fold((0.0, 0.0), |(a, b), (t, x)| (a + (t - mt) * (t - mt), b + (t - mt) * (x - mx)));
         if stt <= 1e-12 {
             return Some(xn);
         }
