@@ -3,11 +3,9 @@
 //! （连同子树，变成 character_book）、只给这个角色用的正则脚本、作者、版本、作者备注、标签、收藏、群聊里多爱说话，
 //! 以及导入时留着的扩展字段。读回来用 card_import
 
-use std::collections::HashSet;
-
 use serde_json::{json, Map, Value};
 
-use crate::ai::prompt::{split_keys, world_rows};
+use crate::ai::prompt::character_world;
 use crate::data::attach::base64;
 use crate::data::regex_io;
 use crate::data::store::{CharacterCard, GreetingMode, KeyLogic, PresetRole, Settings, WorldEntry};
@@ -28,27 +26,15 @@ fn role_name(r: PresetRole) -> &'static str {
     }
 }
 
-/// 只给这个角色用的世界树节点，连同它们的子树，按树的顺序
-fn book_entries<'a>(s: &'a Settings, id: u64) -> Vec<&'a WorldEntry> {
-    let mut inside: HashSet<u64> = HashSet::new();
-    world_rows(&s.world)
-        .into_iter()
-        .map(|(_, e)| e)
-        .filter(|e| {
-            let yes = e.character == id || inside.contains(&e.parent);
-            if yes {
-                inside.insert(e.id);
-            }
-            yes
-        })
-        .collect()
-}
-
 /// 一个世界树节点 → 世界书条目（同 SillyTavern 的 convertWorldInfoToCharacterBook）
 fn book_entry(e: &WorldEntry, i: usize) -> Value {
-    let keys: Vec<&str> = split_keys(&e.keys).collect();
-    let keys2: Vec<&str> = split_keys(&e.keys2).collect();
+    let keys: Vec<&str> = e.keys.iter().map(String::as_str).collect();
+    let keys2: Vec<&str> = e.keys2.iter().map(String::as_str).collect();
     let logic = KeyLogic::ALL.iter().position(|l| *l == e.logic).unwrap_or(0);
+    // SillyTavern 的正则关键词是 /表达式/ 的写法（见 ai/world.rs 的 compile_key）。它的 use_regex 是整条一起算的：
+    // 只有全部都是正则写法时才开（混着字面关键词时开了会把字面的也当正则）
+    let is_regex = crate::ai::world::is_regex_key;
+    let regex_keys = !keys.is_empty() && keys.iter().all(|k| is_regex(k)) && keys2.iter().all(|k| is_regex(k));
     json!({
         "id": i,
         "keys": keys,
@@ -60,7 +46,7 @@ fn book_entry(e: &WorldEntry, i: usize) -> Value {
         "insertion_order": 100,
         "enabled": !e.off,
         "position": "after_char",
-        "use_regex": true,
+        "use_regex": regex_keys,
         "extensions": {
             // 4 是插进对话记录（@depth），1 是角色设定后面
             "position": if e.depth.is_some() { 4 } else { 1 },
@@ -96,7 +82,8 @@ pub(crate) fn card_value(s: &Settings, c: &CharacterCard) -> Value {
     };
     ext.insert("talkativeness".into(), json!(c.talkativeness.unwrap_or(0.5).to_string()));
     ext.insert("fav".into(), json!(c.fav));
-    ext.insert("world".into(), json!(""));
+    // 导入时留着的外部世界书名字照写回去；没有的写空（SillyTavern 自己导出的样子）
+    ext.entry(String::from("world")).or_insert(json!(""));
     if !c.note.trim().is_empty() {
         ext.insert("depth_prompt".into(), json!({ "prompt": c.note, "depth": c.note_depth(), "role": role_name(c.note_role) }));
     }
@@ -104,7 +91,7 @@ pub(crate) fn card_value(s: &Settings, c: &CharacterCard) -> Value {
     if !regex.is_empty() {
         ext.insert("regex_scripts".into(), Value::Array(regex));
     }
-    let entries = book_entries(s, c.id);
+    let entries = character_world(&s.world, c.id);
     let book = (!entries.is_empty()).then(|| {
         // 最上面那个节点的名字当世界书的名字；只有名字、没写内容的节点（目录）不写进去
         let name = entries.first().map_or(String::new(), |e| e.name.clone());
@@ -250,8 +237,8 @@ mod tests {
             ..CharacterCard::default()
         });
         s.world.push(WorldEntry { id: 10, name: "图书馆".into(), character: 1, ..WorldEntry::default() });
-        s.world.push(WorldEntry { id: 11, parent: 10, name: "禁书".into(), keys: "禁书区".into(), text: "在地下".into(), depth: Some(3), sticky: 2, group: "g".into(), ..WorldEntry::default() });
-        s.world.push(WorldEntry { id: 12, name: "别人的".into(), keys: "x".into(), text: "y".into(), ..WorldEntry::default() });
+        s.world.push(WorldEntry { id: 11, parent: 10, name: "禁书".into(), keys: vec!["禁书区".into()], text: "在地下".into(), depth: Some(3), sticky: 2, group: "g".into(), ..WorldEntry::default() });
+        s.world.push(WorldEntry { id: 12, name: "别人的".into(), keys: vec!["x".into()], text: "y".into(), ..WorldEntry::default() });
         s.regex.push(RegexScript { id: 20, name: "去星号".into(), find: "/\\*/g".into(), character: 1, ..RegexScript::default() });
         s
     }
@@ -270,8 +257,30 @@ mod tests {
         assert_eq!(back.book_name, "图书馆");
         assert_eq!(back.book.len(), 1, "只给这个角色用的子树；目录节点没有内容不写");
         let e = &back.book[0];
-        assert_eq!((e.name.as_str(), e.keys.as_str(), e.depth, e.sticky, e.group.as_str(), e.off), ("禁书", "禁书区", Some(3), 2, "g", false));
+        assert_eq!((e.name.as_str(), e.keys.as_slice(), e.depth, e.sticky, e.group.as_str(), e.off), ("禁书", &["禁书区".to_owned()][..], Some(3), 2, "g", false));
         assert_eq!(back.regex.len(), 1);
+    }
+
+    /// 带逗号的关键词、正则写法的关键词、外部世界书的名字：导出再读回来都不走样
+    #[test]
+    fn tricky_keys_and_world_name_survive_the_round_trip() {
+        let mut s = settings();
+        s.world[1].keys = vec!["Smith, J.".into(), "/gr(a|e)y/i".into()];
+        s.characters[0].extensions = json!({ "world": "共享世界书" });
+        let v = card_value(&s, &s.characters[0]);
+        assert_eq!(v.pointer("/data/extensions/world"), Some(&json!("共享世界书")), "外部世界书的名字原样写回");
+        let (keys, use_regex) = (v.pointer("/data/character_book/entries/0/keys"), v.pointer("/data/character_book/entries/0/use_regex"));
+        assert_eq!(keys, Some(&json!(["Smith, J.", "/gr(a|e)y/i"])), "带逗号的不再被拆散");
+        assert_eq!(use_regex, Some(&json!(false)), "混着字面关键词的不开整条的正则");
+        let back = card_import::from_value(&v).unwrap();
+        assert_eq!(back.book[0].keys, ["Smith, J.", "/gr(a|e)y/i"]);
+        assert_eq!(back.extensions, json!({ "world": "共享世界书" }));
+        // 全是正则写法的：导出开 use_regex，读回来照常
+        let mut s2 = settings();
+        s2.world[1].keys = vec!["/^龙$/".into()];
+        let v2 = card_value(&s2, &s2.characters[0]);
+        assert_eq!(v2.pointer("/data/character_book/entries/0/use_regex"), Some(&json!(true)));
+        assert_eq!(card_import::from_value(&v2).unwrap().book[0].keys, ["/^龙$/"]);
     }
 
     #[test]

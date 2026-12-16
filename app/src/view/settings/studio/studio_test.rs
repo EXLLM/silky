@@ -171,6 +171,35 @@ fn buttons_press_and_take_effect() {
     t.close();
 }
 
+/// 删除角色：只给 TA 用的世界树子树、正则脚本跟着删，不留给 TA 的照旧（不留死节点）
+#[test]
+fn deleting_a_character_takes_its_world_subtree_with_it() {
+    let t = Test::new((520.0, 640.0));
+    let cid = t.world(|w, _| {
+        w.studio.add_character(&mut w.store);
+        w.studio.character
+    });
+    let (shared, rid) = t.world(|w, _| {
+        let id = w.store.next_item_id();
+        w.store.update_settings(|s| {
+            s.world.push(crate::data::store::WorldEntry { id, name: "TA 的".into(), character: cid, ..Default::default() });
+            s.world.push(crate::data::store::WorldEntry { id: id + 1, parent: id, keys: vec!["龙".into()], text: "x".into(), ..Default::default() });
+            s.world.push(crate::data::store::WorldEntry { id: id + 2, name: "公共的".into(), ..Default::default() });
+            s.regex.push(crate::data::store::RegexScript { id: id + 3, find: "/x/".into(), character: cid, ..Default::default() });
+        });
+        (id + 2, id + 3)
+    });
+    assert_eq!(t.world_nodes(), 3);
+    t.world(|w, fx| w.studio.delete_character(cid, &mut w.store, fx));
+    t.run(200);
+    t.world(|w, _| {
+        assert_eq!(w.store.settings.world.len(), 1, "只删掉这个角色的子树，公共的照旧");
+        assert_eq!(w.store.settings.world[0].id, shared);
+        assert!(w.store.settings.regex.iter().all(|r| r.id != rid), "正则脚本也跟着删");
+        assert!(w.store.settings.characters.is_empty());
+    });
+}
+
 #[test]
 fn the_page_scrolls() {
     let t = Test::new((520.0, 560.0));

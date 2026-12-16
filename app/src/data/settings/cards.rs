@@ -308,6 +308,15 @@ impl Perception {
     }
 }
 
+/// 一个关键词：SillyTavern 的世界书里一个条目可以带好几条，也可以是 /表达式/ 写的正则（见 ai/world.rs）
+fn keys_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(t) => crate::ai::prompt::split_keys(&t).map(str::to_owned).collect(),
+        Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// 世界树的一个节点：提到关键词时注入。子节点触发时祖先一并注入，关掉的节点整棵子树都不生效
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -316,8 +325,9 @@ pub(crate) struct WorldEntry {
     /// 父节点；0 为根
     pub(crate) parent: u64,
     pub(crate) name: String,
-    /// 关键词，逗号或顿号隔开
-    pub(crate) keys: String,
+    /// 关键词，界面上一行填写、逗号或顿号隔开；导入的照原样一条一条存
+    #[serde(deserialize_with = "keys_field")]
+    pub(crate) keys: Vec<String>,
     pub(crate) text: String,
     pub(crate) off: bool,
     /// 常驻：不用提到也注入
@@ -325,7 +335,8 @@ pub(crate) struct WorldEntry {
     /// 只在和这个角色的对话里生效，连同整棵子树；0 为所有对话
     pub(crate) character: u64,
     /// 次要关键词：写了的话，关键词提到之后还要按 logic 看它们（SillyTavern 的 secondary_keys）
-    pub(crate) keys2: String,
+    #[serde(deserialize_with = "keys_field")]
+    pub(crate) keys2: Vec<String>,
     pub(crate) logic: KeyLogic,
     /// 插进对话记录，后面还有 depth 条消息，以 role 的口吻；None 和别的世界设定放在一起
     pub(crate) depth: Option<u32>,
@@ -343,7 +354,8 @@ pub(crate) struct WorldEntry {
     pub(crate) stop_recurse: bool,
     /// 不占世界树的预算
     pub(crate) ignore_budget: bool,
-    /// 定时效果（按对话里的消息条数）：触发后再留 sticky 条；留完之后 cooldown 条之内不再触发；对话不到 delay 条时不触发
+    /// 定时效果（按对话里距触发处过去了多少条消息）：还没过 sticky 条的照常注入；过了之后 cooldown 条之内不触发；
+    /// 对话不到 delay 条时不触发
     pub(crate) sticky: u32,
     pub(crate) cooldown: u32,
     pub(crate) delay: u32,

@@ -1232,6 +1232,33 @@ fn size_reads_settle_in_the_same_frame_and_never_loop() {
 }
 
 #[test]
+fn resting_swap_refreshes_on_scale_phase_and_atlas_changes() {
+    static WORD: Skin = block();
+    let mut s = stage();
+    static DOWN: Paint = Paint { fill: Ink(1), ..Paint::NONE };
+    static BUTTON: Skin = row().size(120.0, 32.0).pointer().press(&DOWN);
+    s.show(0.0, false, |ui| ui.node(&BUTTON, 0, |ui| ui.swap(&WORD, &T2, "Hold", false)));
+    assert!(s.e.press(Point::new(5.0, 5.0), 0.01).0);
+    for (scale, phased) in [(1.5, false), (1.5, true), (0.96, true)] {
+        s.g.seen.clear();
+        s.e.set_scale(scale, phased);
+        s.step(0.1);
+        assert!(!s.g.seen.is_empty());
+        for key in s.g.seen.keys() {
+            assert_eq!(key.size_bits, (T2.size * scale).to_bits());
+            assert_eq!(key.sub_y != 0, phased);
+        }
+    }
+    s.g.seen.clear();
+    s.g.generation += 1;
+    s.step(1.2);
+    assert!(!s.g.seen.is_empty());
+    s.g.seen.clear();
+    s.step(1.3);
+    assert!(s.g.seen.is_empty());
+}
+
+#[test]
 fn swapped_text_keeps_the_old_words_until_they_have_left() {
     static WORD: Skin = block();
     // 换字跟着全局的文字效果：开着换字（每个测试一个线程，这里改的只管这个测试）

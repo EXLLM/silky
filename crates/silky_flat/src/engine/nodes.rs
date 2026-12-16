@@ -631,7 +631,9 @@ impl<A: 'static> Engine<A> {
                     }
                     ink = self.s.recs[slot].tint;
                     let w = rect[2].max(s);
-                    if layer.set_clip(ink, FlatClip::ink(paints::rgba(col), k, rect[0] + c * w, half * w)) {
+                    let mut tint = FlatClip::ink(paints::rgba(col), k, rect[0] + c * w, half * w);
+                    tint.edge[3] = SHIMMER_DIM;
+                    if layer.set_clip(ink, tint) {
                         layer.touch(at, span);
                     }
                 }

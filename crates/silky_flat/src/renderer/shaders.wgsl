@@ -25,6 +25,11 @@ struct Nodes {
     n: array<Node, 200>,
 }
 
+fn band_weight(x: f32, center: f32, radius: f32) -> f32 {
+    let u = 1.0 - min(abs(x - center) / radius, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
 // 层里左缘在 x 的单色字形、路径的颜色（不预乘）往层的颜色染：与 Pane::inked、fx::mix_color 同一种混合（按 alpha 加权），
 // 染色带按 motion.rs 的 band_weight 减弱
 fn inked(c: vec4<f32>, node: Node, x: f32) -> vec4<f32> {
@@ -33,8 +38,7 @@ fn inked(c: vec4<f32>, node: Node, x: f32) -> vec4<f32> {
         return c;
     }
     if (node.band.y > 0.0) {
-        let u = 1.0 - min(abs(x - node.band.x) / node.band.y, 1.0);
-        k *= u * u * (3.0 - 2.0 * u);
+        k *= band_weight(x, node.band.x, node.band.y);
         if (k <= 0.0) {
             return c;
         }
@@ -295,7 +299,7 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
         alpha *= by.z;
     }
     var d = shift + outer.pose.xy;
-    let opacity = alpha * head.y * outer.pose.z;
+    var opacity = alpha * head.y * outer.pose.z;
     let f = (inst.style >> 16u) & 15u;
     var paint = inst.style & 0xffffu;
     if (paint == 0xffffu) {
@@ -423,6 +427,10 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
             by.pose.w = band.x;
             by.ink = clip_texel(ink, 0u);
             by.band = vec4<f32>(band.y, band.z, 0.0, 0.0);
+            // 流光带以外按启停进度降低不透明度，普通染色 band.w 为零。
+            if (band.w > 0.0) {
+                opacity *= 1.0 - band.w * band.x * (1.0 - band_weight(at.x, band.y, band.z));
+            }
         }
         color = inked(color, by, at.x);
     }

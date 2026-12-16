@@ -396,12 +396,14 @@ impl<A: 'static> Engine<A> {
 
     /// 把变了的图元发出来
     pub fn paint(&mut self, g: &mut dyn Glyphs) {
-        // 贴图集清空过：字全部重发
+        // 缩放、相位或图集代次变化时，换字标签和已落定的正文也要重新取块。
         if g.generation() != self.generation {
             self.generation = g.generation();
-            for k in 0..self.worded_rows.len() {
-                let i = self.worded_rows[k] as usize;
-                let at = self.slot[i] as usize;
+            for &i in self.labels.iter().chain(&self.proses) {
+                let at = self.slot[i as usize] as usize;
+                if self.s.text_clipped[at] || (self.cur.rows[i as usize].prose() && self.wording(i as usize)) {
+                    continue;
+                }
                 self.s.run[at] = None;
                 self.s.stale[at] = true;
                 self.any_p = true;

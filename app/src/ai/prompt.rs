@@ -480,6 +480,23 @@ pub(crate) fn world_rows(entries: &[WorldEntry]) -> Vec<(usize, &WorldEntry)> {
     out
 }
 
+/// 只给这个角色用的节点，连同它们的子树，按树的顺序（导出角色卡、复制、删除角色都按它算）。
+/// 绑到别的角色上的节点不算：删除、复制时它们照旧留在设置里（父节点没了就升到根）
+pub(crate) fn character_world<'a>(entries: &'a [WorldEntry], id: u64) -> Vec<&'a WorldEntry> {
+    let mut inside: HashSet<u64> = HashSet::new();
+    world_rows(entries)
+        .into_iter()
+        .map(|(_, e)| e)
+        .filter(|e| {
+            let yes = e.character == id || (e.character == 0 && inside.contains(&e.parent));
+            if yes {
+                inside.insert(e.id);
+            }
+            yes
+        })
+        .collect()
+}
+
 pub(crate) fn split_keys(keys: &str) -> impl Iterator<Item = &str> {
     keys.split([',', '，', '、', ';', '；', '\n'])
         .map(str::trim)
@@ -499,10 +516,11 @@ fn world_block(hits: &[&WorldEntry]) -> String {
         } else {
             format!("「{}」{text}", e.name.trim())
         };
-        if part.len() > left {
+        // 第一条本身就放不下也放（单独一条的世界设定不该被整个吞掉），之后放不下的连同后面的都不放
+        if !parts.is_empty() && part.len() > left {
             break;
         }
-        left -= part.len();
+        left = left.saturating_sub(part.len());
         parts.push(part);
     }
     if parts.is_empty() {
@@ -669,7 +687,7 @@ mod tests {
         WorldEntry {
             id,
             parent,
-            keys: keys.into(),
+            keys: split_keys(keys).map(str::to_owned).collect(),
             text: text.into(),
             name: format!("e{id}"),
             ..WorldEntry::default()
@@ -808,6 +826,30 @@ mod tests {
         assert_eq!(world_rows(&looped).len(), 1);
     }
 
+    /// 旧设置里逗号隔开的字符串也照常认（新存的照原样一条一条）
+    #[test]
+    fn keys_from_old_comma_string_load_the_same() {
+        let old = serde_json::from_str::<WorldEntry>(r#"{"id":1,"keys":"王城, 都城","keys2":"火，冰"}"#).unwrap();
+        assert_eq!(old.keys, ["王城", "都城"]);
+        assert_eq!(old.keys2, ["火", "冰"]);
+        let new = serde_json::from_str::<WorldEntry>(r#"{"id":1,"keys":["Smith, J."],"keys2":[]}"#).unwrap();
+        assert_eq!(new.keys, ["Smith, J."], "数组里带逗号的不再被拆散");
+        assert!(new.keys2.is_empty());
+    }
+
+    /// 单条本身就放不下的也照放进去：不再被整个吞掉
+    #[test]
+    fn oversized_world_entry_is_included_anyway() {
+        let long = WorldEntry { text: "长".repeat(MAX_WORLD_BYTES * 2), ..entry(1, 0, "龙", "") };
+        assert_eq!(world_hits(&[long.clone()], "龙", 0).len(), 1, "照常触发");
+        let mut s = Settings { prompts_on: true, ..Settings::default() };
+        s.world = vec![long.clone(), WorldEntry { id: 2, ..entry(1, 0, "龙", "短") }];
+        let b = assemble(&inputs(&s, None, None, "龙"));
+        let world = b.iter().find(|x| x.slot == Slot::World).expect("有世界设定这一块");
+        assert!(world.text.len() > MAX_WORLD_BYTES, "单条超上限的也整个放进去");
+        assert_eq!(world.text.matches('「').count(), 1, "预算空了之后，别的照旧放不下");
+    }
+
     #[test]
     fn world_scope_secondary_keys_and_matching_options() {
         let ids = |w: &[WorldEntry], t: &str, c: u64| world_hits(w, t, c).iter().map(|e| e.id).collect::<Vec<_>>();
@@ -817,7 +859,7 @@ mod tests {
         assert!(ids(&w, "龙", 8).is_empty() && ids(&w, "龙", 0).is_empty());
         w[0].character = 0;
         // 次要关键词
-        let e = |logic| WorldEntry { keys2: "火, 冰".into(), logic, ..entry(3, 0, "龙", "x") };
+        let e = |logic| WorldEntry { keys2: split_keys("火, 冰").map(str::to_owned).collect(), logic, ..entry(3, 0, "龙", "x") };
         let hit = |logic, t: &str| !world_hits(&[e(logic)], t, 0).is_empty();
         assert!(hit(KeyLogic::AndAny, "龙 火") && !hit(KeyLogic::AndAny, "龙"));
         assert!(hit(KeyLogic::AndAll, "龙 火 冰") && !hit(KeyLogic::AndAll, "龙 火"));

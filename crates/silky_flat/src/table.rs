@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use crate::layout_types::*;
 use crate::engine::{Cut, Engine, Hit, Piece, Words, SPILL};
 use crate::frame::{DragPhase, Fire};
-use crate::motion::{band, lift, GlyphPose, Lay};
+use crate::motion::{band, shimmer_color, GlyphPose, Lay};
 use crate::text_fx::WordPose;
 use crate::paints;
 use crate::screen::{Children, HitRegion, KeyLayer, PaintInput, Placement};
@@ -862,7 +862,7 @@ fn words(pane: &mut Pane, w: &Words<'_>, b: Rect<Px>, blur: f32, now: f64) {
     let span = b.width.0.max(1.0);
     let shine = w.shimmer.map(|s| s.at(now)).filter(|(k, ..)| *k > 0.001);
     let tint = |c: Hsl, x: f32| match shine {
-        Some((k, center, half)) => crate::fx::mix_color(c, Hsl { a: c.a, ..lift(c) }, band((x / span).clamp(0.0, 1.0), center, half) * k),
+        Some((k, center, half)) => shimmer_color(c, k, band((x / span).clamp(0.0, 1.0), center, half)),
         None => c,
     };
     // 按阅读顺序排在第几个字号宽：上面一行整行排完才轮到下一行（加载波，见 text_fx.rs）

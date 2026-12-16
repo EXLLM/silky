@@ -10,11 +10,12 @@ use smallvec::SmallVec;
 
 use crate::style::{Moves, Type};
 use crate::text::Shaped;
-use crate::text_fx::{ease_back, haze, settle_at, TextWave, WordPose};
+use crate::text_fx::{haze, TextWave, WordPose};
 
 /// 换字：新字在旧字开始离开后多久开始升起，每个字升起的时长，第一个字到最后一个字的错开，旧字离开的时长与错开
 const ENTER_DELAY: f32 = 0.05;
 const ENTER_DUR: f32 = 0.42;
+const RISE_DUR: f32 = 0.36;
 const ENTER_SPREAD: f32 = 0.14;
 const LEAVE_DUR: f32 = 0.24;
 const LEAVE_SPREAD: f32 = 0.08;
@@ -23,9 +24,9 @@ const RISE_EM: f32 = 0.42;
 const LEAVE_EM: f32 = 0.32;
 const BLUR_EM: f32 = 0.14;
 /// 换字时字的散开：旧字飘走时从中间往两边散开、新字升起时从两边收回中间（以字号为单位）；起步时缩小的比例
-const FAN_EM: f32 = 0.10;
-const LEAVE_SHRINK: f32 = 0.14;
-const ENTER_SHRINK: f32 = 0.10;
+const FAN_EM: f32 = 0.03;
+const LEAVE_SHRINK: f32 = 0.05;
+const ENTER_SHRINK: f32 = 0.04;
 /// 换字时框的大小从旧的过去的时长
 const SIZE_DUR: f32 = 0.36;
 /// 换颜色的字（Ui::swap_recolor）每个字升起、飘走得慢几倍：字没变，动作要看得出来
@@ -39,6 +40,8 @@ const SHIMMER_IN: f32 = 0.25;
 const SHIMMER_OUT: f32 = 0.45;
 /// 流光把字色在 OKLab 里提亮多少（色度不动：红字扫过的是亮一点点的红，不往白混）
 const SHIMMER_LIFT: f32 = 0.04;
+/// 光带以外最多减去原字色三成的不透明度，启停跟着流光一起淡入淡出。
+pub(crate) const SHIMMER_DIM: f32 = 0.30;
 /// 光晕泛开一次的周期、最大时比圆点大出的直径
 pub(crate) const PULSE_PERIOD: f64 = 1.3;
 pub(crate) const PULSE_GROW: f32 = 11.0;
@@ -407,15 +410,18 @@ impl Swap {
             return (p.alpha > 0.0).then_some(p);
         }
         let t = enter_k(now, since, f, self.durs().0);
-        // 位移、缩放在糊退干净前走完，不拖着亚像素的尾巴（见 text_fx::settle_at）
-        let m = (t / settle_at(BLUR_EM * fs, 0.7)).min(1.0);
+        // 上升用 360ms，最后 60ms 只收模糊。换色慢放时两段同比拉长。
+        let m = (t * ENTER_DUR / RISE_DUR).min(1.0);
         let e = ease_out(m);
+        // 仍在移动时给模糊留一点余量，最后一小段平滑退掉，避免清晰笔画在亚像素间拖尾。
+        let dy = RISE_EM * (1.0 - e) * fs;
+        let tail = (0.4 + dy * 0.1) * (1.0 - ease_in_out(((t - 0.74) / 0.26).clamp(0.0, 1.0)));
         Some(WordPose {
             dx: (0.5 - f) * FAN_EM * fs * (1.0 - e),
-            dy: RISE_EM * (1.0 - e) * fs,
-            scale: 1.0 - ENTER_SHRINK * (1.0 - ease_back(m)),
+            dy,
+            scale: 1.0 - ENTER_SHRINK * (1.0 - e),
             alpha: ease_out((t / 0.7).min(1.0)),
-            sigma: haze(BLUR_EM * fs, t),
+            sigma: haze(BLUR_EM * fs, t).max(tail.min(BLUR_EM * fs)),
         })
     }
 }
@@ -474,6 +480,11 @@ pub(crate) fn lift(c: Hsl) -> Hsl {
     let mut o = crate::color::Oklab::from(Srgba::from(c));
     o.l = (o.l + SHIMMER_LIFT).min(1.0);
     Hsl { a: 1.0, ..Srgba::from(o).into() }
+}
+
+/// 与 shaders.wgsl 的 inked 一致，亮带中心恢复原有不透明度。
+pub(crate) fn shimmer_color(c: Hsl, k: f32, weight: f32) -> Hsl {
+    mix_color(c, Hsl { a: c.a, ..lift(c) }, k * weight).mul_alpha(1.0 - SHIMMER_DIM * k * (1.0 - weight))
 }
 
 /// 亮带在 x 处的强弱（同 silky_flat 的 band_weight）
@@ -626,8 +637,29 @@ mod tests {
         assert_eq!(s.wrap, None);
     }
 
-    /// 换字升起：糊退到看得出笔画时（σ < 0.4）位移、缩放已经走完，不拖着亚像素的尾巴（见 text_fx::settle_at）。
-    /// 小字糊得轻，按 SETTLE_MIN 走完会晚一点点，剩下的不到 0.05 像素（量过这以下看不出发灰）
+    #[test]
+    fn shimmer_preserves_source_alpha_at_peak_and_when_off() {
+        let c = Hsl { a: 0.6, ..Hsl::default() };
+        assert_eq!(shimmer_color(c, 0.0, 0.5), c);
+        assert!((shimmer_color(c, 1.0, 0.0).a - 0.42).abs() < 1e-6);
+        assert!((shimmer_color(c, 0.5, 0.0).a - 0.51).abs() < 1e-6);
+        assert!((shimmer_color(c, 1.0, 1.0).a - c.a).abs() < 1e-6);
+    }
+
+    #[test]
+    fn swap_rise_moves_past_126ms_without_overshoot() {
+        let mut s = Swap::default();
+        s.reload(0.0, None);
+        let pose = |ms: f64| s.enter_pose(0.05 + ms / 1000.0, 0.0, 0.0, 16.0).unwrap();
+        assert!(pose(126.0).dy > 1.5);
+        assert!(pose(360.0).dy < 0.001);
+        for i in 0..420 {
+            let (a, b) = (pose(i as f64), pose((i + 1) as f64));
+            assert!(a.dy >= b.dy && a.scale <= b.scale && b.scale <= 1.0 && a.sigma >= b.sigma);
+        }
+    }
+
+    /// 笔画变清楚时，剩余位移与缩放不足 0.05 像素。
     #[test]
     fn swap_rise_settles_before_the_haze_clears() {
         for fs in [12.0, 16.0, 32.0] {
