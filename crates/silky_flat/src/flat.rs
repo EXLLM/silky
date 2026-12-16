@@ -156,6 +156,7 @@ pub struct Dirt {
     pub(crate) runs: Vec<([u32; 2], u32)>,
     /// 动过的裁切、外观、图元
     pub(crate) clips: Vec<u32>,
+    pub(crate) unscoped_clip: bool,
     pub(crate) paints: Vec<[u32; 2]>,
     pub(crate) insts: Vec<[u32; 2]>,
 }
@@ -166,6 +167,7 @@ impl Dirt {
         self.nodes.clear();
         self.runs.clear();
         self.clips.clear();
+        self.unscoped_clip = false;
         self.paints.clear();
         self.insts.clear();
     }
@@ -245,6 +247,13 @@ impl FlatLayer {
 
     /// 改裁切表里的一条，返回变没变
     pub fn set_clip(&mut self, i: u32, c: FlatClip) -> bool {
+        let changed = self.set_group_clip(i, c);
+        self.dirt.unscoped_clip |= changed;
+        changed
+    }
+
+    /// 组变换和随动裁切。调用方用 shifted 标记自身或祖先覆盖的图元区间。
+    pub(crate) fn set_group_clip(&mut self, i: u32, c: FlatClip) -> bool {
         let was = &mut self.clips[i as usize];
         if *was == c {
             return false;

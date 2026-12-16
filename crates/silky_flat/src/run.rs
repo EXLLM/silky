@@ -1,8 +1,9 @@
 //! 运行时：一个应用世界、一个窗口、一只投递箱。
 //!
 //! 世界（应用自己的根结构）是一个普通的值，放在 Rt 里。事件、任务投递回来的、延后的工作都直接拿到它的 `&mut`，
-//! 副作用（任务、剪贴板、窗口）走 [`Fx`]。不记谁读了什么：拿着世界跑过一段就把代数加一，
-//! 屏下一帧把各张表重写一遍，与上一遍逐字节比较，没变的不往下走。逐帧的一步和根准备默认没改，用返回值说改了没有。
+//! 副作用（任务、剪贴板、窗口）走 [`Fx`]。默认拿着世界跑过一段就把代数加一。
+//! 指针事件可用 Fx::rewrite_only 或 Fx::repaint_only 列出受影响的表，跳过这一次加代。
+//! 代数变了，屏下一帧把各张表重写一遍，与上一遍逐字节比较，没变的不往下走。逐帧的一步和根准备默认没改，用返回值说改了没有。
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -192,7 +193,7 @@ impl Rt {
     pub(crate) fn enter_taking<W: 'static, R>(&mut self, pane: Option<&mut Pane>, f: impl FnOnce(&mut W, &mut Fx<W>) -> R) -> Option<(R, bool)> {
         self.update(pane, |rt, pane| {
             let mut w = rt.world.take()?;
-            let mut fx = Fx { rt, pane, taken: false, _w: PhantomData };
+            let mut fx = Fx { rt, pane, taken: false, local: false, _w: PhantomData };
             let r = f(w.downcast_mut().expect("世界不是这个类型"), &mut fx);
             let taken = fx.taken;
             rt.world = Some(w);
@@ -238,7 +239,7 @@ impl Rt {
         let mut pane = Pane::new(options, self)?;
         self.pane = PaneSlot::Lent;
         let screen = self.update(Some(&mut pane), |rt, pane| {
-            let (w, screen) = build(&mut Fx { rt, pane, taken: false, _w: PhantomData });
+            let (w, screen) = build(&mut Fx { rt, pane, taken: false, local: false, _w: PhantomData });
             rt.world = Some(Box::new(w));
             screen
         });
@@ -298,6 +299,7 @@ pub struct Fx<'a, W> {
     pane: Option<&'a mut Pane>,
     /// 这一段拦下了正在派发的事件
     taken: bool,
+    pub(crate) local: bool,
     _w: PhantomData<fn(&mut W)>,
 }
 
@@ -333,6 +335,22 @@ impl<'a, W: 'static> Fx<'a, W> {
 
     pub fn bg<R: Send + 'static>(&self, f: impl Future<Output = R> + Send + 'static) -> Task<R> {
         self.rt.bg.spawn(f)
+    }
+
+    /// Ui 指针事件回调中声明本次修改只影响指定的表，下一帧重写它。
+    /// 多次调用取并集。调用方必须列全读取者；根准备也依赖此值或依赖不明时，
+    /// 保留默认的全局更新。仅作用于当前回调，其他回调及 later 的工作仍独立通知。
+    pub fn rewrite_only(&mut self, table: &crate::FlatView<W>) {
+        table.rewrite();
+        self.local = true;
+        self.rt.frame_wanted = true;
+    }
+
+    /// 同 Self::rewrite_only，只需重新执行绘制闭包时用，见 FlatView::repaint。
+    pub fn repaint_only(&mut self, table: &crate::FlatView<W>) {
+        table.repaint();
+        self.local = true;
+        self.rt.frame_wanted = true;
     }
 
     /// 正在派发的事件到这里为止，不再往外层传（只在事件里跑的这一段有效）

@@ -51,15 +51,23 @@ impl Renderer {
         }));
         let mut flats = std::mem::take(&mut self.painted.scratch_keys);
         flats.clear();
-        if !self.flats.dirty
-            && self.painted.flats.len() == scene.flats.len()
+        let reuse = self.painted.flats.len() == scene.flats.len();
+        #[cfg(test)]
+        let reuse = reuse && !self.flats.force_rebuild;
+        if reuse
             && self.painted.flats.iter().zip(&scene.flats).all(|(k, f)| k.matches(f))
         {
             flats.extend_from_slice(&self.painted.flats);
+            if self.flats.dirty {
+                for (key, usage) in flats.iter_mut().zip(&scene.flats) {
+                    self.flats.update_bounds(&mut self.painted, key, usage);
+                }
+            }
         } else {
             self.painted.flat_bounds.clear();
             self.painted.flat_chunks.clear();
             flats.extend(scene.flats.iter().map(|f| FlatKey::of(f, &mut self.painted.flat_bounds, &mut self.painted.flat_chunks)));
+            self.painted.build_bounds(&flats);
         }
         let plan = self.painted.plan(&Now { scene, batches, nodes, customs: &customs, flats: &flats, tables: Some(&self.flats), at: self.now, clear: [clear.r, clear.g, clear.b, clear.a], size, same });
         self.painted.scratch_customs = customs;

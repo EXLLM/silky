@@ -161,14 +161,17 @@ pub(crate) struct TextEngine {
     clock: u64,
     /// 条数到这么多时扫一遍（见 end）
     next_sweep: usize,
+    frames_since_sweep: usize,
 }
 
 /// 没有节点拿着的整形结果留多少条：抽屉收起又打开、列表滚出去又滚回来时还在
 const IDLE_KEEP: usize = 256;
+/// 没有新增条目时，节点仍可能释放大量引用。
+const SWEEP_INTERVAL: usize = 120;
 
 impl TextEngine {
     pub fn new(ts: Arc<Typesetter>) -> Self {
-        Self { ts, fonts: vec![Str::new_static(UI_FAMILY)], shaped: 0, cache: FastMap::default(), clock: 0, next_sweep: IDLE_KEEP }
+        Self { ts, fonts: vec![Str::new_static(UI_FAMILY)], shaped: 0, cache: FastMap::default(), clock: 0, next_sweep: IDLE_KEEP, frames_since_sweep: 0 }
     }
 
     fn font(&self, t: &Type) -> Typeface {
@@ -199,11 +202,16 @@ impl TextEngine {
     }
 
     /// 写完一张表：没人拿着的多了，从最久没用到的丢起，留下最近的 IDLE_KEEP 条。
-    /// 下次要等再多出四分之一个上限才扫，扫的次数按新整形的量摊
+    /// 新增四分之一个上限或到达复查间隔时再扫。
     pub fn end(&mut self) {
-        if self.cache.len() <= self.next_sweep {
+        if self.cache.len() <= IDLE_KEEP {
             return;
         }
+        self.frames_since_sweep += 1;
+        if self.cache.len() <= self.next_sweep && self.frames_since_sweep < SWEEP_INTERVAL {
+            return;
+        }
+        self.frames_since_sweep = 0;
         let mut idle: Vec<u64> = self.cache.values().filter(|x| Rc::strong_count(&x.0) == 1).map(|x| x.1).collect();
         if idle.len() > IDLE_KEEP {
             let cut = idle.len() - IDLE_KEEP;
@@ -217,13 +225,19 @@ impl TextEngine {
     /// 换了字体：全部重来
     pub fn forget(&mut self) {
         self.cache.clear();
+        self.next_sweep = IDLE_KEEP;
+        self.frames_since_sweep = 0;
     }
+}
+
+fn width_key(w: f32) -> u32 {
+    (w * 1000.0).round().to_bits()
 }
 
 impl Shaped {
     pub fn laid(&self, width: Option<f32>, te: &TextEngine) -> Rc<Laid> {
         let t = self.ty;
-        let bits = width.map(|w| (w * 1000.0).round().to_bits());
+        let bits = width.map(width_key);
         if let Some(hit) = {
             let mut m = self.laid.borrow_mut();
             m.iter().position(|l| l.width == bits).map(|pos| {
@@ -300,7 +314,7 @@ impl Shaped {
 
     /// 最后的宽度里用哪一种折法：只看内容与宽度（没取整到像素的，与量高度时的是同一个），与以前量过什么无关
     pub fn fit(&self, w: f32, te: &TextEngine) -> Rc<Laid> {
-        let bits = Some(w.to_bits());
+        let bits = Some(width_key(w));
         if let Some(hit) = {
             let mut m = self.laid.borrow_mut();
             let pos = m.iter().position(|l| l.width == bits)
@@ -593,4 +607,49 @@ fn truncate(line: &TextBlock, runs: &[RunStyle], width: Px, fs: Px, ts: &Typeset
     }
     out.push(RunStyle { len: ellipsis.len(), ..out.last().cloned().unwrap_or_else(|| tail(0)) });
     ts.paragraphs(s.into(), fs, &out, Fold::NONE).into_iter().next().unwrap_or_else(|| line.clone())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    static T: Type = crate::style::ty(14., Ink(1));
+
+    #[test]
+    fn fit_reuses_measured_widths_without_aliasing() {
+        let mut te = TextEngine::new(Arc::new(Typesetter::new(Default::default())));
+        let sh = te.shape(1, &"word ".repeat(60), &T, &[]);
+        let measured: Vec<_> = (0..4).map(|i| sh.laid(Some(100. + i as f32), &te)).collect();
+        for i in 0..40 {
+            let j = i % 4;
+            assert!(Rc::ptr_eq(&measured[j], &sh.fit(100. + j as f32, &te)));
+        }
+        let sh = te.shape(2, "short", &T, &[]);
+        let narrow = sh.laid(Some(1.), &te);
+        let wide = sh.fit(1000., &te);
+        assert!(!Rc::ptr_eq(&narrow, &wide));
+        assert!(Rc::ptr_eq(&wide, &sh.laid(None, &te)));
+    }
+
+    #[test]
+    fn released_entries_age_out_without_new_text() {
+        let mut te = TextEngine::new(Arc::new(Typesetter::new(Default::default())));
+        let held: Vec<_> = (0..4096).map(|i| te.shape(i, &format!("line{i}"), &T, &[])).collect();
+        te.end();
+        assert_eq!(te.cache.len(), held.len());
+        let keep = held[0].clone();
+        drop(held);
+        for _ in 0..SWEEP_INTERVAL {
+            te.end();
+        }
+        assert_eq!(te.cache.len(), IDLE_KEEP + 1);
+        assert!(Rc::ptr_eq(&te.cache[&0].0, &keep));
+        assert!(te.cache.contains_key(&4095));
+        te.forget();
+        for i in 0..=IDLE_KEEP {
+            te.shape(i as u64, &format!("line{i}"), &T, &[]);
+        }
+        te.end();
+        assert_eq!(te.cache.len(), IDLE_KEEP);
+    }
 }

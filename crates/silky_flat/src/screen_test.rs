@@ -20,6 +20,7 @@ struct Leaf {
     trace: Option<Rc<RefCell<Vec<String>>>>,
     name: &'static str,
     propagation: u8,
+    press: Option<fn(&mut Root, &mut Fx<Root>)>,
     scroll: Option<Rc<TraceScroll>>,
 }
 
@@ -37,6 +38,7 @@ fn leaf(i: usize, w: &Root, ui: &mut Pen<Root>) {
     let skin = if l.scroll.is_some() { skin.scrolls() } else { skin };
     let skin = ui.styled(skin);
     let body = |ui: &mut Pen<Root>| {
+        if let Some(press) = l.press { ui.on_press(press); }
         if l.trace.is_some() {
             ui.on_hover(move |w, _, on| {
                 let l = &w.leaves[i];
@@ -156,7 +158,7 @@ fn ui(tweak: impl Fn(&mut Vec<Leaf>) + 'static) -> Option<Ui> {
             rt.open(PaneOptions::default(), |fx| {
                 let ts = fx.typesetter().clone();
                 let mut leaves: Vec<Leaf> = [0xff0000, 0x00aaff, 0x8800ff].into_iter().zip(&counts[1..]).enumerate().map(|(i, (color, n))| {
-                    Leaf { count: n.clone(), color, height: 50.0, hover: false, reads: None, replay: None, trace: None, name: ["甲表", "乙表", "丙表"][i], propagation: 0, scroll: None }
+                    Leaf { count: n.clone(), color, height: 50.0, hover: false, reads: None, replay: None, trace: None, name: ["甲表", "乙表", "丙表"][i], propagation: 0, press: None, scroll: None }
                 }).collect();
                 tweak(&mut leaves);
                 let tables = (0..leaves.len()).map(|i| FlatView::new(&ts, colors, move |w: &Root, ui: &mut Pen<Root>| leaf(i, w, ui))).collect();
@@ -659,5 +661,101 @@ fn check_bound_hit(group: bool, local: bool) {
             assert!(h.look(|d: &Demo| d.writes.get()) > 1);
             assert!(h.screenshot().unwrap().2 == pixels, "解除绑定后像素应完全相同");
         }
+    });
+}
+
+#[cfg(test)]
+mod update_bench;
+
+#[test]
+fn repaint_only_records_the_requested_table_once() {
+    Headless::with_virtual_time(|| {
+        let Some(ui) = ui(|_| {}) else { return };
+        let child = ui.h.look(|w: &Root| w.tables[1].clone());
+        child.repaint();
+        child.repaint();
+        let cost = crate::profile::measure_writes(|| ui.h.force_frame());
+        assert_eq!(ui.take(), [0; 4]);
+        assert_eq!(cost.solves, 0);
+        let paints = |s: &crate::profile::Writes| s.by_table.values().map(|t| t.passes[4]).sum::<usize>();
+        assert_eq!(paints(&cost), 1);
+        assert_eq!(paints(&crate::profile::measure_writes(|| ui.h.force_frame())), 0);
+        child.repaint();
+        child.rewrite();
+        ui.h.force_frame();
+        assert_eq!(ui.take(), [0, 0, 1, 0]);
+        ui.check();
+    });
+}
+
+#[test]
+fn pointer_updates_are_scoped_to_one_callback() {
+    Headless::with_virtual_time(|| {
+        let Some(ui) = ui(|leaves| {
+            leaves[2].reads = Some(0);
+            leaves[0].press = Some(|w, fx| {
+                w.leaves[0].color = 0x123456;
+                fx.rewrite_only(&w.tables[0]);
+                fx.rewrite_only(&w.tables[2]);
+                fx.stop();
+            });
+            leaves[1].press = Some(|w, fx| {
+                fx.repaint_only(&w.tables[1]);
+                fx.later(|w, _| w.leaves[0].color = 0xabcdef);
+            });
+        }) else { return };
+        let epoch = crate::run::epoch();
+        ui.h.click(50., 25.);
+        ui.settle();
+        assert_eq!(crate::run::epoch(), epoch);
+        assert_eq!(ui.take(), [0, 1, 0, 1]);
+        assert_eq!(ui.pixel(50, 125), [0x12, 0x34, 0x56]);
+        ui.check();
+        ui.take();
+        ui.h.click(50., 75.);
+        ui.settle();
+        assert_eq!(ui.take(), [1; 4]);
+        assert_eq!(ui.pixel(50, 125), [0xab, 0xcd, 0xef]);
+        ui.check();
+    });
+}
+
+#[test]
+fn a_single_repaint_prepares_one_of_many_tables() {
+    struct Grid(Vec<Flat<Grid>>);
+    static PAGE: Skin = col().full();
+    static ROW: Skin = block().size(64., 2.);
+    fn grid(g: &Grid, ui: &mut Pen<Grid>) {
+        ui.node(&PAGE, 0, |ui| {
+            for (i, row) in g.0.iter().enumerate() { ui.view(&ROW, i as u64, row); }
+        });
+    }
+    let _gpu = crate::check::gpu();
+    Headless::with_virtual_time(|| {
+        let h = Headless::launch(Size::new(Px(96.), Px(300.)), 1., Duration::from_millis(8), |rt| {
+            rt.open(PaneOptions::default(), |fx| {
+                let ts = fx.typesetter();
+                let rows = (0..128).map(|_| FlatView::filling(ts, |_, _| {}, |_, ui| ui.leaf(&ROW, 0))).collect();
+                (Grid(rows), Screen::new(FlatView::filling(ts, |_, _| {}, grid)))
+            }).unwrap();
+        });
+        h.run_for(Duration::from_millis(200));
+        if h.screenshot().is_err() { return; }
+        let row = h.look(|g: &Grid| g.0[67].clone());
+        for _ in 0..3 {
+            row.repaint();
+            let stats = crate::profile::measure_writes(|| h.force_frame());
+            let visits = |i: usize| stats.by_table.values().map(|t| t.passes[i]).sum::<usize>();
+            assert_eq!(visits(0), 1);
+            assert_eq!(visits(3), 0);
+            assert_eq!(visits(4), 1);
+            assert_eq!(visits(6), 129);
+        }
+        let stats = crate::profile::measure_writes(|| {
+            h.act(|_: &mut Grid, _| {});
+            h.force_frame();
+        });
+        assert_eq!(stats.tables, 129);
+        assert_eq!(h.verify(0).unwrap().0, 0);
     });
 }

@@ -48,3 +48,6 @@ use globals::*;
 use pipeline::*;
 use present::*;
 use state::*;
+
+#[cfg(test)]
+pub(crate) mod present_bench;

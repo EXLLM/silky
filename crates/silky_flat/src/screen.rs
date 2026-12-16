@@ -158,7 +158,11 @@ struct Child {
     at: Option<Placement>,
 }
 
+type Pending = Rc<RefCell<FastMap<u64, ()>>>;
+
 struct Mounted<A: 'static> {
+    // 挂载销毁时回调一起失效。FlatView 只持有弱引用。
+    _notify: Rc<dyn Fn()>,
     table: TableView<A>,
     out: Surface,
     /// 写表时世界的代数
@@ -188,8 +192,12 @@ struct Mounted<A: 'static> {
 }
 
 impl<A: 'static> Mounted<A> {
-    fn new(table: TableView<A>, id: TickHandle, depth: u32, parent: Option<TickHandle>) -> Self {
+    fn new(table: TableView<A>, id: TickHandle, depth: u32, parent: Option<TickHandle>, pending: &Pending) -> Self {
+        let queue = pending.clone();
+        let notify: Rc<dyn Fn()> = Rc::new(move || { queue.borrow_mut().insert(id.number(), ()); });
+        table.view.watch_mount(&notify);
         Self {
+            _notify: notify,
             table, out: Surface::new(id), seen: 0,
             drawn: 0, visible: 0, depth, dirty: true, wrote: true, hover: false, need_place: true, need_paint: true, at: None,
             pre_scope: None, paint_scope: None, placed: None, last_pieces: SmallVec::new(), last_paths: false, parent, regions: Vec::new(), input: None, fits: Vec::new(), placed_children: Vec::new(), painted_children: Vec::new(),
@@ -203,7 +211,7 @@ impl<A: 'static> Mounted<A> {
     }
 
     fn urgent(&self) -> bool {
-        self.dirty || self.hover || self.out.needs_frame() || self.changed()
+        self.dirty || self.hover || self.out.needs_frame() || self.table.repaint_pending() || self.changed()
     }
 }
 
@@ -221,6 +229,8 @@ pub struct Screen<A: 'static> {
     tables: FastMap<u64, Rc<RefCell<Mounted<A>>>>,
     order: Vec<(u32, u64)>,
     order_dirty: bool,
+    pending: Pending,
+    epoch: u64,
     top: Option<RootPrepare>,
     hook: Option<InputHook>,
     input: InputFrame,
@@ -236,8 +246,9 @@ impl<A: 'static> Screen<A> {
         let root = TickHandle::for_surface(2);
         let table = TableView { view: flat };
         let mut tables = FastMap::default();
-        tables.insert(root.number(), Rc::new(RefCell::new(Mounted::new(table, root, 0, None))));
-        Self { root, tables, order: Vec::new(), order_dirty: true, top: None, hook: None, input: InputFrame::default(), hovered: SmallVec::new(), held: SmallVec::new(), notified_focus: SmallVec::new(), frame: 0 }
+        let pending = Pending::default();
+        tables.insert(root.number(), Rc::new(RefCell::new(Mounted::new(table, root, 0, None, &pending))));
+        Self { root, tables, pending, epoch: 0, order: Vec::new(), order_dirty: true, top: None, hook: None, input: InputFrame::default(), hovered: SmallVec::new(), held: SmallVec::new(), notified_focus: SmallVec::new(), frame: 0 }
     }
 
     /// 根视图需要在写表前推进应用自己的状态时，在这里登记。世界改过后的下一帧跑；返回 true 是它又改了别的表要读的，各张表照新的写。
@@ -268,7 +279,7 @@ impl<A: 'static> Screen<A> {
         let id = TickHandle::for_surface(crate::mix(crate::mix(parent.number(), row), table.key()).max(3));
         self.tables.entry(id.number()).or_insert_with(|| {
             self.order_dirty = true;
-            Rc::new(RefCell::new(Mounted::new(table, id, depth, Some(parent))))
+            Rc::new(RefCell::new(Mounted::new(table, id, depth, Some(parent), &self.pending)))
         });
         id
     }
@@ -283,7 +294,15 @@ impl<A: 'static> Screen<A> {
             node.need_place |= tick.is_some();
             return;
         }
-        if !(full || tick.is_some() || node.dirty || node.out.needs_frame() || changed) {
+        if !(full || tick.is_some() || node.dirty || node.out.needs_frame() || node.table.repaint_pending() || changed) {
+            return;
+        }
+        // 只有绘制闭包的输入变了，且没有应用时钟要推进。跳过 tick，保留先前的布局和重放记录。
+        if !full && tick.is_none() && !node.dirty && !changed && !node.out.needs_frame()
+            && node.table.repaint_pending() && !node.table.has_step()
+        {
+            node.need_paint |= node.table.take_repaint();
+            node.drawn = self.frame;
             return;
         }
         let ticking = !full && !node.dirty && !changed && tick.unwrap_or(true);
@@ -292,6 +311,7 @@ impl<A: 'static> Screen<A> {
             node.seen = crate::run::epoch();
         }
         let need_place = wrote || full || node.dirty || changed || node.table.needs_place();
+        node.need_paint |= node.table.take_repaint();
         node.drawn = self.frame;
         node.wrote |= wrote || full || node.dirty || changed;
         node.dirty = false;
@@ -552,7 +572,9 @@ impl<'a, A: 'static> Children<'a, A> {
 
 impl<A: 'static> Drive for Screen<A> {
     fn needs_frame(&self) -> bool {
-        self.top.as_ref().is_some_and(|t| t.seen != crate::run::epoch() || t.out.needs_frame()) || self.tables.values().any(|table| table.borrow().urgent())
+        self.top.as_ref().is_some_and(|t| t.seen != crate::run::epoch() || t.out.needs_frame())
+            || self.epoch != crate::run::epoch()
+            || self.pending.borrow().keys().any(|id| self.tables.get(id).is_some_and(|t| t.borrow().urgent()))
     }
 
     fn needs_surface(&self, id: TickHandle) -> bool {
@@ -575,23 +597,72 @@ impl<A: 'static> Drive for Screen<A> {
             top.seen = crate::run::epoch();
         }
         let full = pane.take_full() | full;
-        if std::mem::take(&mut self.order_dirty) {
-            self.order.clear();
-            self.order.extend(self.tables.iter().filter(|(_, t)| t.borrow().depth > 0).map(|(&id, t)| (t.borrow().depth, id)));
-            self.order.sort_unstable();
-        }
-        self.prepare(self.root, full, pane, app);
-        for i in 0..self.order.len() {
-            let id = self.order[i].1;
-            self.prepare(TickHandle::for_surface(id), full, pane, app);
-        }
-        timing.lap(Phase::Build);
         let vp = pane.view_size();
         let outer = Placement { rest: Point::default(), moved: Point::default(), size: Size::new(vp.width.0, vp.height.0), offset: Point::default() };
+        let epoch = crate::run::epoch();
+        let global = first || full || self.epoch != epoch;
+        self.epoch = epoch;
+        let mut work = SmallVec::<[(u32, u64); 8]>::new();
+        if global {
+            self.pending.borrow_mut().clear();
+            if std::mem::take(&mut self.order_dirty) {
+                self.order.clear();
+                self.order.extend(self.tables.iter().filter(|(_, t)| t.borrow().depth > 0).map(|(&id, t)| (t.borrow().depth, id)));
+                self.order.sort_unstable();
+            }
+            self.prepare(self.root, full, pane, app);
+            for i in 0..self.order.len() {
+                let id = self.order[i].1;
+                self.prepare(TickHandle::for_surface(id), full, pane, app);
+            }
+        } else {
+            // 先取快照，准备期间新来的请求留给本帧摆放或下一帧。
+            let mut pending = self.pending.borrow_mut();
+            pending.extend(pane.pending_ticks().map(|id| (id, ())));
+            for (id, _) in pending.drain() {
+                if let Some(node) = self.tables.get(&id) {
+                    work.push((node.borrow().depth, id));
+                }
+            }
+            drop(pending);
+            work.sort_unstable();
+            for &(_, id) in &work {
+                self.prepare(TickHandle::for_surface(id), false, pane, app);
+            }
+        }
+        timing.lap(Phase::Build);
+        // 只画叶表时沿用上次的作用域。子表测量可能刚刚要求重排父表，不能漏掉。
+        let direct = !global && work.len() == 1 && self.epoch == crate::run::epoch() && self.pending.borrow().is_empty()
+            && pane.pending_ticks().next().is_none()
+            && {
+                let root = self.tables[&self.root.number()].borrow();
+                root.at == Some(outer) && root.pre_scope.as_ref() == Some(&pane.paint_scope())
+            }
+            && work.iter().all(|&(_, id)| {
+                let n = self.tables[&id].borrow();
+                !n.need_place && n.paint_scope.is_some() && n.painted_children.is_empty() && n.placed_children.is_empty()
+            });
         let mut placed_any = false;
-        self.place(self.root, outer, pane, app, &mut placed_any);
-        timing.lap(Phase::Layout);
-        self.paint(self.root, pane, app);
+        if direct {
+            timing.lap(Phase::Layout);
+            for &(_, id) in &work {
+                let node = self.tables[&id].clone();
+                let mut n = node.borrow_mut();
+                n.hover = false;
+                let paint = n.need_paint.then(|| n.paint_scope.clone().unwrap());
+                drop(n);
+                if let Some(scope) = paint {
+                    pane.in_paint_scope(&scope, |pane| self.paint(TickHandle::for_surface(id), pane, app));
+                }
+                if node.borrow().out.needs_frame() {
+                    self.pending.borrow_mut().insert(id, ());
+                }
+            }
+        } else {
+            self.place(self.root, outer, pane, app, &mut placed_any);
+            timing.lap(Phase::Layout);
+            self.paint(self.root, pane, app);
+        }
 
         let mut out = pane.begin_window_frame();
         if let Some(top) = &self.top {
@@ -612,7 +683,7 @@ impl<A: 'static> Drive for Screen<A> {
         if crate::profile::measuring() {
             for node_rc in self.tables.values() {
                 let mut node = node_rc.borrow_mut();
-                if node.visible != self.frame {
+                if !direct && node.visible != self.frame {
                     continue;
                 }
                 let picture = node.out.fingerprint();
@@ -620,16 +691,19 @@ impl<A: 'static> Drive for Screen<A> {
                 node.picture = Some(picture);
             }
         }
-        self.tables.retain(|_, n| {
-            let n = n.borrow();
-            if n.visible == self.frame {
-                true
-            } else {
-                self.order_dirty = true;
-                pane.release_surface(&n.out);
-                false
-            }
-        });
+        if !direct {
+            self.tables.retain(|&id, n| {
+                let n = n.borrow();
+                if n.visible == self.frame {
+                    if n.urgent() { self.pending.borrow_mut().insert(id, ()); }
+                    true
+                } else {
+                    self.order_dirty = true;
+                    pane.release_surface(&n.out);
+                    false
+                }
+            });
+        }
         pane.retain_surface_ticks(|id| self.tables.contains_key(&id.number()) || (id.number() == 1 && self.top.is_some()));
         pane.submit_frame(out);
         timing.lap(Phase::Paint);
@@ -694,6 +768,7 @@ impl<A: 'static> Drive for Screen<A> {
                     let mut node = node_rc.borrow_mut();
                     node.need_paint = true;
                     node.hover = true;
+                    self.pending.borrow_mut().insert(id.number(), ());
                     any = true;
                 }
             }

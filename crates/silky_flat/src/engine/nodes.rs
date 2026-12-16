@@ -475,7 +475,7 @@ impl<A: 'static> Engine<A> {
     fn pose(&mut self, layer: &mut FlatLayer, i: usize, rec: u32, a: Acc, own: bool) {
         let s = self.scale;
         let was = std::mem::replace(&mut self.poses[rec as usize], a);
-        let changed = layer.set_clip(rec, FlatClip::pose([a.d[0] * s, a.d[1] * s], a.opacity));
+        let changed = layer.set_group_clip(rec, FlatClip::pose([a.d[0] * s, a.d[1] * s], a.opacity));
         if own {
             // 外面挪了、自己正好又挪回来的，相对外面还是动了
             self.stirred = true;
@@ -531,7 +531,7 @@ impl<A: 'static> Engine<A> {
                 if outer != 0 {
                     edge = merge_edges(layer.clips[outer as usize].edge, edge);
                 }
-                if layer.set_clip(recs.cut, FlatClip { rect: c, edge }) {
+                if layer.set_group_clip(recs.cut, FlatClip { rect: c, edge }) {
                     if due {
                         layer.shifted(self.inner_span(i, false), recs.cut);
                     }
@@ -637,7 +637,7 @@ impl<A: 'static> Engine<A> {
                 }
             }
             let [group, clip] = self.s.tied[slot];
-            if self.s.local_cut[slot] && layer.set_clip(clip, FlatClip::local(rect, group, shift)) {
+            if self.s.local_cut[slot] && layer.set_group_clip(clip, FlatClip::local(rect, group, shift)) {
                 layer.shifted(self.inner_span(i, false), clip);
                 self.stir_up(clip);
             }

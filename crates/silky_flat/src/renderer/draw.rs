@@ -26,11 +26,13 @@ impl Renderer {
     /// nodes：各层动画此刻的值（见 motion.rs），第 0 层是不动的根；now：这一帧的时刻
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(&mut self, scene: &mut Scene, nodes: &[NodeGpu], now: Instant, atlas: &mut GlyphAtlas, clear: crate::Srgba, ahead: bool, replay: bool, pre_present: impl FnOnce()) -> DrawOutcome {
+        let mut lap = profile::Lap::start();
         let frame = match self.acquire() {
             AcquireOutcome::Frame(f) => f,
             AcquireOutcome::Retry => return DrawOutcome::Skipped { retry: true },
             AcquireOutcome::Parked => return DrawOutcome::Skipped { retry: false },
         };
+        lap.lap(profile::Phase::Acquire);
         self.refresh_shaders();
         self.frame += 1;
         let frame_no = self.frame;
@@ -38,7 +40,6 @@ impl Renderer {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let viewport = [frame.texture().width(), frame.texture().height()];
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let mut lap = profile::Lap::start();
         if let Some(t) = &mut self.timer {
             t.stamp(&mut encoder, 0);
         }
@@ -52,17 +53,19 @@ impl Renderer {
         self.upload_scene_images(&mut encoder, scene, wall);
         self.touch_scene_images(scene, wall);
         let missing = scene.batches.iter().filter(|b| matches!(b, Batch::Instances { aux: AuxTexture::Image(id), .. } if !self.images.contains_key(id))).count();
-        let unchanged = replay && !std::mem::take(&mut self.trimmed);
+        let trimmed = std::mem::take(&mut self.trimmed);
+        let unchanged = replay && !trimmed;
         if !unchanged {
             let span = self.timer.as_mut().and_then(|t| t.span_begin(&mut encoder, "paths"));
             self.paths.prepare(device, queue, &mut encoder, &self.aux_layout, scene);
             if let Some(t) = &mut self.timer { t.span_end(&mut encoder, span); }
-            lap.lap(profile::Phase::Upload);
         }
+        lap.lap(profile::Phase::Upload);
         if !unchanged || blur_invalid {
             self.prepare_blur(device, queue, &mut encoder, scene);
         }
         lap.lap(profile::Phase::Blur);
+        if profile::enabled() { profile::take_flat_bytes(); }
         self.sync_flat_layers(device, queue, scene, frame_no, &mut lap);
         if let Some(t) = &mut self.timer {
             t.stamp(&mut encoder, 1);
@@ -73,6 +76,7 @@ impl Renderer {
         }
 
         self.upload_instances(device, queue, scene, unchanged);
+        lap.lap(profile::Phase::Upload);
 
         let occluder = scene.occluder(viewport.map(|v| v as f32));
         let mut clear = occluder.and_then(|o| o.clear).map_or(clear, |[r, g, b]| crate::Srgba { r, g, b, a: 1.0 });
@@ -90,6 +94,7 @@ impl Renderer {
             }
         }
         let plan = if self.present.is_some() { self.plan(scene, &batches, nodes, clear, viewport, replay) } else { Plan::WHOLE };
+        lap.lap(profile::Phase::Plan);
         let damage = plan.region;
         let mut regions = std::mem::take(self.painted.regions());
         if regions.is_empty() {
@@ -139,7 +144,16 @@ impl Renderer {
         if let Some(t) = &mut self.timer {
             t.stamp(&mut encoder, 3);
         }
-        if let Some(p) = &self.present {
+        let present = self.present.as_ref();
+        #[cfg(test)]
+        let present = present.filter(|p| {
+            if let Some(image) = super::present_bench::draw(device, &mut encoder, p, frame.texture(), &regions) {
+                self.offscreen = Some(image);
+                return false;
+            }
+            true
+        });
+        if let Some(p) = present {
             p.draw(&mut encoder, &frame.texture().create_view(&Default::default()));
         }
         self.uniforms.flush();
@@ -164,6 +178,7 @@ impl Renderer {
                 customs: scene.customs.len() as u32,
                 batches: scene.batches.len() as u32,
                 painted: regions.iter().map(|r| r.rect.map_or(100.0, |[.., w, h]| 100.0 * w as f32 * h as f32 / (viewport[0] as f32 * viewport[1] as f32))).sum(),
+                flat_bytes: profile::take_flat_bytes(),
                 upload_bytes: if unchanged { 0 } else { std::mem::size_of_val(scene.instances.as_slice()) as u64 },
             });
         }

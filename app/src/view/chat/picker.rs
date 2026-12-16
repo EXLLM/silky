@@ -2,6 +2,7 @@
 //! 卡片里的标题、正文、按钮错峰滑入、淡入；收起时同一条曲线退回右侧，条目一齐退场。来回切换从此刻的位置接着走。
 //! 玻璃开着时卡片是一块玻璃（与删除确认卡片同一种材质），关着时是主题的面板色。预览图片时没有卡片：图直接浮在虚化的界面上
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -66,6 +67,8 @@ pub(crate) struct Picker {
     trash: Vec<Arc<Bitmap>>,
     /// 复制按钮点下去的内缩回弹（同亮条点选的回弹）
     press: Option<Press>,
+    button_scale: Rc<Cell<f32>>,
+    sliding: bool,
     /// 屏上有东西（含收起途中的）
     shown: bool,
     /// 窗口的宽高与缩放
@@ -84,6 +87,8 @@ impl Picker {
             preview: None,
             trash: Vec::new(),
             press: None,
+            button_scale: Rc::new(Cell::new(1.0)),
+            sliding: false,
             shown: false,
             room: (0.0, 0.0, 1.0),
         }
@@ -228,8 +233,11 @@ fn step(w: &mut World, _: bool, fx: &mut Fx<World>) -> Step {
     let room = (f32::from(v.width), f32::from(v.height), fx.pane().scale_factor());
     let mut rewrite = std::mem::replace(&mut p.room, room) != room;
     let now = now();
-    rewrite |= p.drawer.animating(now);
-    if p.shown && !p.drawer.visible(now) {
+    // 卡片只用前两组。落定那一帧仍要写入终值。
+    let sliding = !p.drawer.panel_tween().done(now) || !p.drawer.item_tween(0).done(now) || !p.drawer.item_tween(1).done(now);
+    let was_sliding = std::mem::replace(&mut p.sliding, sliding);
+    rewrite |= sliding || was_sliding;
+    if p.shown && !p.drawer.is_open() && !sliding {
         p.shown = false;
         p.drop_preview();
         p.text = Edit::viewer("");
@@ -238,12 +246,15 @@ fn step(w: &mut World, _: bool, fx: &mut Fx<World>) -> Step {
         }
         rewrite = true;
     }
-    if p.press.as_ref().is_some_and(|x| x.scale(wall).is_none()) {
+    let scale = p.press.as_ref().and_then(|x| x.scale(wall));
+    if scale.is_none() {
         p.press = None;
-        rewrite = true;
     }
-    rewrite |= p.press.is_some();
-    Step { rewrite, more: p.drawer.animating(now) || p.press.is_some() }
+    let scale = scale.unwrap_or(1.0);
+    if p.button_scale.replace(scale) != scale {
+        p.flat.repaint();
+    }
+    Step { rewrite, more: sliding || p.press.is_some() }
 }
 
 fn view(w: &World, ui: &mut Ui<World>) {
@@ -396,15 +407,17 @@ fn foot(p: &Picker, glass: Option<GlassLook>, faint: usize, ui: &mut Ui<World>) 
         });
     }
     ui.node(&SECOND[0], 2, |ui| {
-        ui.on_drag(|w, _, d| {
+        ui.on_drag(|w, fx, d| {
             if d.phase == DragPhase::Start {
                 w.picker.press = Some(Press::new());
             }
+            fx.repaint_only(&w.picker.flat);
         });
         ui.on_press(|w, fx| w.picker.copy(fx));
         let tint = glass.map(|g| g.tint(theme.accent));
-        let k = p.press.as_ref().and_then(|x| x.scale(silky_flat::now())).unwrap_or(1.0);
+        let scale = p.button_scale.clone();
         ui.draw(&COVER, 0, move |d, w| {
+            let k = scale.get();
             let inset = |v: Px| v * ((1.0 - k) * 0.5);
             let b = Rect::new(d.bounds.at() + Point::new(inset(d.bounds.width), inset(d.bounds.height)), d.bounds.size() * k);
             match tint {
@@ -462,3 +475,43 @@ static MAIN_TEXT: Type = BUTTON_TEXT;
 static SECOND_TEXT: Type = BUTTON_TEXT.ink(TEXT);
 static SECOND_BUSY: [Type; 2] = [BUTTON_TEXT.ink(MUTED), BUTTON_TEXT.ink(TEXT_SOFT)];
 const BUTTON_TEXT: Type = ty(13.0, WHITE).medium();
+
+#[cfg(test)]
+#[test]
+fn copy_bounce_repaints_without_rewriting() {
+    use crate::data::store::Store;
+    use silky_flat::platform::headless::Headless;
+    use std::time::Duration;
+    Headless::with_virtual_time(|| {
+        let h = Headless::launch(Size::new(Px(720.), Px(640.)), 1., Duration::from_millis(16), |rt| {
+            rt.open(PaneOptions::default(), |fx| {
+                let mut w = World::with_store(Store::blank(Vec::new()), fx);
+                w.picker.open("测试回弹");
+                let screen = Screen::new(w.picker.flat.clone());
+                (w, screen)
+            }).unwrap();
+        });
+        let ms = Duration::from_millis;
+        h.run_for(ms(1600));
+        let Some((_, _, rest)) = h.screenshot().ok() else { return };
+        let at = h.look(|w: &World| {
+            let e = w.picker.flat.engine().borrow();
+            let row = e.rows().iter().enumerate().find(|(i, _)| e.text_of(*i) == tr("全部复制")).unwrap().1;
+            let [x, y, width, height] = e.seen(row.id).unwrap();
+            Point::new(Px(x + width * 0.5), Px(y + height * 0.5))
+        });
+        let down = silky_flat::profile::measure_writes(|| {
+            h.input(RawInput::PointerDown(PointerDown { button: Button::Left, at, mods: Mods::default(), clicks: 1 }));
+            h.run_for(ms(32));
+        });
+        assert_eq!(down.tables, 0);
+        let stats = silky_flat::profile::measure_writes(|| { h.run_for(ms(64)); });
+        assert_eq!(stats.tables, 0);
+        assert!(h.look(|w: &World| w.picker.button_scale.get()) < 0.95);
+        assert!(h.screenshot().unwrap().2 != rest);
+        assert_eq!(h.verify(0).unwrap().0, 0);
+        h.run_for(ms(700));
+        assert!(h.look(|w: &World| w.picker.press.is_none() && w.picker.button_scale.get() == 1.0));
+        assert!(h.screenshot().unwrap().2 == rest);
+    });
+}

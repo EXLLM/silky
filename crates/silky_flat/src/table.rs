@@ -38,6 +38,8 @@ pub struct FlatView<A: 'static> {
     written: Cell<bool>,
     /// 世界没改也要照新的写一遍（见 rewrite）
     stale: Cell<bool>,
+    repaint: Cell<bool>,
+    mounts: RefCell<SmallVec<[std::rc::Weak<dyn Fn()>; 1]>>,
     /// 焦点在这一块里：按键、输入法归正在编辑的那一行（见 typing.rs）
     pub(crate) focus: FocusKey,
     /// 按内容定高地嵌在另一块里（见 Ui::view_fit）
@@ -133,6 +135,8 @@ impl<A: 'static> FlatView<A> {
             interpolate_text,
             written: Cell::new(false),
             stale: Cell::new(false),
+            repaint: Cell::new(false),
+            mounts: RefCell::default(),
             focus: FocusKey::new(),
             fit: Rc::default(),
             keys: RefCell::new(None),
@@ -183,7 +187,26 @@ impl<A: 'static> FlatView<A> {
 
     /// 下一帧照新的写一遍，世界不必改过：根准备算出来、只有这一块读的东西变了时用，别的表不跟着重写
     pub fn rewrite(&self) {
-        self.stale.set(true);
+        if !self.stale.replace(true) { self.notify_mounts(); }
+    }
+
+    /// 在 stepping 中标记本表重新绘制，例如 Ui::draw 读取的共享颜色或缩放改变。
+    /// 复用原来的布局、命中区域和绘制闭包。结构或闭包捕获的值改变时请用 rewrite。
+    /// 与 rewrite 一样，不单独唤醒窗口。
+    pub fn repaint(&self) {
+        if !self.repaint.replace(true) { self.notify_mounts(); }
+    }
+
+    pub(crate) fn watch_mount(&self, notify: &Rc<dyn Fn()>) {
+        let mut mounts = self.mounts.borrow_mut();
+        mounts.retain(|m| m.strong_count() != 0);
+        mounts.push(Rc::downgrade(notify));
+    }
+
+    fn notify_mounts(&self) {
+        for notify in self.mounts.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+            notify();
+        }
     }
 
     /// 隔了一阵没显示、又要显示了（见 Engine::restart）
@@ -504,6 +527,18 @@ impl<A: 'static> TableView<A> {
 
     pub(crate) fn profile_tag(&self) -> crate::profile::TableTag {
         (std::any::type_name::<A>(), self.key())
+    }
+
+    pub(crate) fn has_step(&self) -> bool {
+        self.view.step.borrow().is_some()
+    }
+
+    pub(crate) fn repaint_pending(&self) -> bool {
+        self.view.repaint.get()
+    }
+
+    pub(crate) fn take_repaint(&self) -> bool {
+        self.view.repaint.take()
     }
 
     pub(crate) fn stale(&self) -> bool {
@@ -947,9 +982,12 @@ fn apply<A: 'static>(view: &Flat<A>, tick: TickHandle, hit: Hit<A>, pane: &mut P
     taken
 }
 
-/// 跑一个事件，算改过世界。返回它有没有拦下正在派发的事件（[`Fx::stop`]）
+/// 跑一个事件，未指定局部更新时算改过世界。返回它有没有拦下正在派发的事件（[`Fx::stop`]）
 fn run<A: 'static>(f: Fire<A>, pane: &mut Pane, rt: &mut Rt) -> bool {
-    let Some(((), taken)) = rt.enter_taking(Some(pane), |w, fx| f.run(w, fx)) else { return false };
-    rt.touch();
+    let Some((local, taken)) = rt.enter_taking(Some(pane), |w, fx| {
+        f.run(w, fx);
+        fx.local
+    }) else { return false };
+    if !local { rt.touch(); }
     taken
 }

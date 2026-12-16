@@ -886,7 +886,10 @@ fn rows(h: &HistoryPanel, store: &Store, bars: Bars, glass: Option<GlassLook>, o
                         ui.cell(ROW_RADIUS);
                         ui.shift(dx, -spacing.shift(i));
                         if gone.is_none() {
-                            ui.on_hover(move |w, _, on| w.history.hover(id, on));
+                            ui.on_hover(move |w, fx, on| {
+                                w.history.hover(id, on);
+                                fx.rewrite_only(&w.history.flat);
+                            });
                             ui.on_drag(move |w, fx, d| {
                                 let at = fx.pane().pointer();
                                 w.history.drag(id, d.phase, at, &w.store);

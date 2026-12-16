@@ -3,9 +3,9 @@
 //! - tree：窗口根更新场景的 CPU 时间（写表、布局、摆放与绘制）；重放帧沿用场景；
 //! - draw：渲染器的 CPU 时间（上传、录制命令、提交、呈现）；
 //! - gpu：这一帧的命令在显卡上执行的时间（要设备支持编码器里的时间戳查询；不支持时不打印）；
-//! - cpu µs：各阶段平均每帧的 CPU 时间（见 Phase）；gpu µs：显卡上各段的平均时间（见 GPU_SEGMENTS）；
+//! - cpu µs：各阶段平均每帧的墙钟时间（acquire 和 submit 可包含等待）（见 Phase）；gpu µs：显卡上各段的平均时间（见 GPU_SEGMENTS）；
 //! - inst / glyph / flat / blur / custom / batch：场景里的实例数（其中字形多少）、平表图元数、模糊精灵数、自定义绘制数、绘制批次数；
-//! - up：这一帧传给显卡的实例字节数；painted：重画了窗口的百分之几（见 damage.rs）；
+//! - up：普通实例上传量，flat_up：平表图元与节点、裁切、外观贴图实际写入的字节数；painted：重画了窗口的百分之几（见 damage.rs）；
 //! - paths：本次统计内路径图集查询次数、新画块数（按行 / 直接积分 / 分块）和准备命令的 CPU 总时间，属于 upload；
 //! - pace：连续出帧（动画、拖动）时相邻两帧开始的间隔：赶上了几次刷新、掉了几次（间隔超过刷新周期的 1.5 倍）、最长的间隔，
 //!   以及刷新周期。卡顿看这一项：miss 不是 0 时再看是 tree、draw 还是 gpu 超了周期；
@@ -55,7 +55,9 @@ pub enum Phase {
     Blur,
     /// 自定义绘制的 prepare
     Custom,
-    /// 实例上传与主渲染的录制（含背景拷贝、滤镜）
+    Acquire,
+    Plan,
+    /// 主渲染的录制（含背景拷贝、滤镜）
     Record,
     /// wgpu 在 finish 时才把各个通道真正编码成驱动的命令（屏障、资源状态的追踪都在这里）
     Finish,
@@ -63,7 +65,7 @@ pub enum Phase {
     Present,
 }
 
-const PHASES: [&str; 10] = ["build", "layout", "paint", "upload", "blur", "custom", "record", "finish", "submit", "present"];
+const PHASES: [&str; 12] = ["build", "layout", "paint", "upload", "blur", "custom", "acquire", "plan", "record", "finish", "submit", "present"];
 
 /// 文字系统的冷路径（见模块说明的 text）
 #[derive(Clone, Copy)]
@@ -105,6 +107,21 @@ pub(crate) fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
 }
 
+// 每次写入只累加本线程的字节数，避免逐次锁住全局统计。
+thread_local! {
+    static FLAT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn flat_upload(bytes: usize) {
+    if enabled() {
+        FLAT_BYTES.with(|v| v.set(v.get() + bytes as u64));
+    }
+}
+
+pub(super) fn take_flat_bytes() -> u64 {
+    FLAT_BYTES.replace(0)
+}
+
 /// 一帧的场景规模（渲染器填）
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SceneStats {
@@ -115,6 +132,7 @@ pub(crate) struct SceneStats {
     pub customs: u32,
     pub batches: u32,
     pub upload_bytes: u64,
+    pub flat_bytes: u64,
     /// 重画了窗口的百分之几（见 damage.rs）
     pub painted: f32,
 }
@@ -148,7 +166,7 @@ static TOTALS: Mutex<Totals> = Mutex::new(Totals {
     tree: Vec::new(),
     draw: Vec::new(),
     gpu: Vec::new(),
-    scene: SceneStats { instances: 0, glyphs: 0, flat: 0, blurred: 0, customs: 0, batches: 0, upload_bytes: 0, painted: 0.0 },
+    scene: SceneStats { instances: 0, glyphs: 0, flat: 0, blurred: 0, customs: 0, batches: 0, upload_bytes: 0, flat_bytes: 0, painted: 0.0 },
     scene_frames: 0,
     paths: (0, 0, 0, 0, Duration::ZERO),
     phases: [Duration::ZERO; PHASES.len()],
@@ -232,6 +250,7 @@ pub(crate) fn scene(stats: SceneStats) {
     s.customs += stats.customs;
     s.batches += stats.batches;
     s.upload_bytes += stats.upload_bytes;
+    s.flat_bytes += stats.flat_bytes;
     s.painted += stats.painted;
     t.scene_frames += 1;
 }
@@ -314,7 +333,7 @@ fn report(t: &mut Totals) -> String {
         out.push_str(&format!("[frame/s]   spans µs: {}\n", spans.join(" · ")));
     }
     out.push_str(&format!(
-        "[frame/s] frames {frames} (replay {replays}) · {} · {} · {} · inst {:.0} (glyph {:.0}) · flat {:.0} · blur {:.0} · custom {:.0} · batch {:.0} · up {:.0}KB · painted {:.0}%",
+        "[frame/s] frames {frames} (replay {replays}) · {} · {} · {} · inst {:.0} (glyph {:.0}) · flat {:.0} · blur {:.0} · custom {:.0} · batch {:.0} · up {:.0}KB · flat_up {:.0}B · painted {:.0}%",
         fmt("tree", tree),
         fmt("draw", draw),
         fmt("gpu", gpu),
@@ -325,6 +344,7 @@ fn report(t: &mut Totals) -> String {
         s.customs as f32 / n,
         s.batches as f32 / n,
         s.upload_bytes as f32 / n / 1024.0,
+        s.flat_bytes as f32 / n,
         s.painted / n,
     ));
     t.frames = 0;

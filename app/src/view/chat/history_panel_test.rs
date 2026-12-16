@@ -180,6 +180,21 @@ const W: f32 = 400.0;
     }
 
     #[test]
+    fn hover_rewrites_only_history() {
+        Headless::with_virtual_time(|| {
+            let t = Test::open(N, 1.0);
+            t.rest();
+            let writes = silky_flat::profile::measure_writes(|| {
+                t.h.mouse_move(200.0, row_y(5, 0.0));
+                t.h.run_for(Duration::from_millis(32));
+            });
+            assert_eq!(t.look(|p| p.hover), Some(N - 5));
+            assert_eq!(writes.root_prepares, 0);
+            assert_eq!(writes.tables, 1);
+        });
+    }
+
+    #[test]
     fn rows_open_on_click_and_the_keyboard_moves_the_bar() {
         let t = Test::open(N, 1.0);
         t.rest();

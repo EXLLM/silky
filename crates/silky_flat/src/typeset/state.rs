@@ -205,8 +205,9 @@ impl State {
                 (x, start) = (w, end);
             }
         }
+        let mut cursor = RunCursor::default();
         for &end in &cuts[done..] {
-            let seg_runs = slice_runs(runs, start, end);
+            let seg_runs = cursor.slice(runs, start, end);
             let l = self.shape(&s[start..end], font_size, &seg_runs);
             if start == 0 {
                 (out.ascent, out.descent) = (l.ascent, l.descent);
@@ -528,6 +529,25 @@ pub(super) fn runs_agree(a: &[(usize, FontId)], b: &[(usize, FontId)]) -> usize 
     at
 }
 
+/// 顺序切段时跳过已用完的字体区间。复用前缀后，第一次切段可以从段落中间开始。
+#[derive(Default)]
+struct RunCursor {
+    first: usize,
+    offset: usize,
+}
+
+impl RunCursor {
+    fn slice(&mut self, runs: &[(usize, FontId)], start: usize, end: usize) -> SmallVec<[(usize, FontId); 4]> {
+        debug_assert!(start >= self.offset);
+        // 保留最后一项，空段仍需用它的字体。
+        while self.first + 1 < runs.len() && self.offset + runs[self.first].0 <= start {
+            self.offset += runs[self.first].0;
+            self.first += 1;
+        }
+        slice_runs(&runs[self.first..], start - self.offset, end - self.offset)
+    }
+}
+
 /// 按字节位置截出 [start, end) 范围内的各段字体
 pub(super) fn slice_runs(runs: &[(usize, FontId)], start: usize, end: usize) -> SmallVec<[(usize, FontId); 4]> {
     let mut out = SmallVec::new();
@@ -680,4 +700,18 @@ impl Prep {
         let m = outline.rasterize(dx, f32::from(sub_y) * step, variable)?;
         Some(RasterizedGlyph { left: m.left, top: m.top, width: m.width, height: m.height, data: m.data, color: false })
     }
+}
+
+#[test]
+fn run_cursor_matches_full_scan_after_reused_prefix() {
+    let runs = [(0, FontId(0)), (7, FontId(1)), (0, FontId(2)), (13, FontId(3)), (4, FontId(4))];
+    for start in 0..=24 {
+        let mut cursor = RunCursor::default();
+        for i in start..=24 {
+            let end = (i + 5).min(24);
+            assert_eq!(cursor.slice(&runs, i, end), slice_runs(&runs, i, end));
+        }
+        assert_eq!(cursor.first, runs.len() - 1);
+    }
+    assert!(RunCursor::default().slice(&[], 0, 0).is_empty());
 }

@@ -114,6 +114,7 @@ impl<T: Pod + PartialEq> Table<T> {
         let part = |r: usize, rows: usize, x0: usize, x1: usize| {
             let from = r * per + x0;
             let to = (from + if rows > 1 { rows * per } else { x1 - x0 }).min(now.len());
+            super::profile::flat_upload((to - from) * size_of::<T>());
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
@@ -204,6 +205,7 @@ struct Gpu {
     /// 这一帧变了的范围：变之前的、变之后的（这一层静止时的窗口坐标）。没变的是空的
     changed: (Rect, Rect),
     head_changed: bool,
+    rebuild_bounds: bool,
     dirty_span_end: u32,
     len_delta: i64,
     dirty_runs: Vec<(std::ops::Range<u32>, Rect, Rect)>,
@@ -218,6 +220,8 @@ pub(super) struct FlatCache {
     pipeline: Hot<wgpu::RenderPipeline>,
     layers: FastMap<u64, Gpu>,
     pub(super) dirty: bool,
+    #[cfg(test)]
+    pub(super) force_rebuild: bool,
 }
 
 /// 读三张表的绑定：顶点着色器用 textureLoad 取
@@ -278,7 +282,11 @@ impl FlatCache {
     pub fn new(device: &wgpu::Device, [globals, atlas, aux]: [&wgpu::BindGroupLayout; 3], format: wgpu::TextureFormat) -> Self {
         let layout = table_layout(device);
         let pipeline = Hot::new(device, || pipeline(device, [globals, atlas, aux, &layout], format));
-        Self { layout, pipeline, dirty: true, layers: FastMap::default() }
+        Self {
+            layout, pipeline, dirty: true, layers: FastMap::default(),
+            #[cfg(test)]
+            force_rebuild: false,
+        }
     }
 
     pub fn refresh(&mut self, device: &wgpu::Device, [globals, atlas, aux]: [&wgpu::BindGroupLayout; 3], format: wgpu::TextureFormat) {
@@ -298,6 +306,35 @@ impl FlatCache {
     pub fn bound(&self, id: u64) -> Option<(&wgpu::Buffer, &wgpu::BindGroup)> {
         let g = self.layers.get(&id)?;
         Some((g.buffer.as_ref()?, &g.group))
+    }
+
+    pub(super) fn update_bounds(&self, painted: &mut super::damage::Painted, key: &mut super::damage::FlatKey, usage: &crate::scene::FlatUse) {
+        let g = &self.layers[&usage.layer.borrow().id];
+        if g.rebuild_bounds {
+            painted.refresh_range(key, usage, usage.range.clone());
+            return;
+        }
+        let moves = &g.moved_insts;
+        let start = moves.partition_point(|m| m.0 < usage.range.start);
+        let end = moves.partition_point(|m| m.0 < usage.range.end);
+        painted.patch_bounds(key, usage, &moves[start..end]);
+        // 父子滚动可能重叠。保留各自的损伤裁切，仅合并包围盒更新。
+        let mut pending: Option<std::ops::Range<u32>> = None;
+        for (range, ..) in &g.dirty_runs {
+            if range.end <= usage.range.start { continue; }
+            if range.start >= usage.range.end { break; }
+            if let Some(prev) = &mut pending {
+                if range.start <= prev.end {
+                    prev.end = prev.end.max(range.end);
+                    continue;
+                }
+                painted.refresh_range(key, usage, prev.clone());
+            }
+            pending = Some(range.clone());
+        }
+        if let Some(range) = pending {
+            painted.refresh_range(key, usage, range);
+        }
     }
 
     pub fn changed_in(&self, id: u64, range: std::ops::Range<u32>) -> (Rect, Rect) {
@@ -377,6 +414,7 @@ impl FlatCache {
                 group,
                 changed: (EMPTY, EMPTY),
                 head_changed: false,
+                rebuild_bounds: false,
                 dirty_span_end: 0,
                 len_delta: 0,
                 dirty_runs: Vec::new(),
@@ -389,9 +427,14 @@ impl FlatCache {
         }
         g.frame = frame;
         let d = &mut layer.dirt;
-        self.dirty |= d.all || !d.nodes.is_empty() || !d.clips.is_empty() || !d.paints.is_empty() || !d.insts.is_empty()
-            || !d.runs.is_empty() || g.insts.len() != layer.insts.len()
-            || g.nodes.copy.get(HEAD) != layer.nodes.get(HEAD) || g.clips.copy.first() != layer.clips.first();
+        // 共享裁切、结构变化只使本层失效。外观中只有阴影的 fill2 参与 inst_rect。
+        g.rebuild_bounds = d.all || d.unscoped_clip || (!d.clips.is_empty() && d.runs.is_empty())
+            || !d.insts.is_empty() || g.insts.len() != layer.insts.len()
+            || g.nodes.copy.get(HEAD) != layer.nodes.get(HEAD) || g.clips.copy.first() != layer.clips.first()
+            || d.paints.iter().any(|&[a, b]| (a as usize..b as usize).any(|i| {
+                g.paints.copy.get(i).map(|p| p.fill2) != layer.paints.get(i).map(|p| p.fill2)
+            }));
+        self.dirty |= g.rebuild_bounds || !d.nodes.is_empty() || !d.runs.is_empty() || !d.paints.is_empty();
         let regroup = if d.all || g.insts.len() != layer.insts.len() {
             g.changed = changes(g, layer);
             g.moved_insts.sort_unstable_by_key(|x| x.0);
@@ -404,6 +447,8 @@ impl FlatCache {
             d.paints.sort_unstable();
             merge_inst_ranges(&mut d.insts);
             g.changed = moved(g, layer);
+            g.dirty_runs.sort_unstable_by_key(|(r, ..)| r.start);
+            g.rebuild_bounds |= g.moved_insts.len() > layer.insts.len() / 4;
             g.moved_insts.sort_unstable_by_key(|x| x.0);
             let d = &layer.dirt;
             for &[a, b] in &d.insts {
@@ -447,6 +492,7 @@ impl Gpu {
         let stride = size_of::<FlatInst>();
         let mut any = false;
         for_each_diff_span(&self.insts, now, 32, |a, b| {
+            super::profile::flat_upload((b - a) * stride);
             queue.write_buffer(self.buffer.as_ref().expect("建好了"), (a * stride) as u64, &bytes[a * stride..b * stride]);
             any = true;
         });
@@ -464,6 +510,7 @@ impl Gpu {
         if a >= b || self.insts[a..b] == now[a..b] {
             return;
         }
+        super::profile::flat_upload((b - a) * size_of::<FlatInst>());
         self.insts[a..b].copy_from_slice(&now[a..b]);
         queue.write_buffer(self.buffer.as_ref().expect("建好了"), (a * size_of::<FlatInst>()) as u64, bytemuck::cast_slice(&now[a..b]));
     }
@@ -759,3 +806,6 @@ mod tests {
         assert_eq!(bounds(&l, 0..2, &mut Vec::new()), [-1.0, -1.0, 801.0, 601.0]);
     }
 }
+
+#[cfg(test)]
+mod bounds_bench;

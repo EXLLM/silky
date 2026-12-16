@@ -117,6 +117,8 @@ pub(super) struct Painted {
     tiles: tiles::History,
     pub(super) flat_bounds: Vec<Rect>,
     pub(super) flat_chunks: Vec<Rect>,
+    // 与 flat_chunks 同段，存每段块包围盒树的内部节点，0 号不用。
+    parents: Vec<Rect>,
     items: Vec<Item>,
     instances: Vec<Instance>,
     blurred: Vec<BlurSprite>,
@@ -285,7 +287,98 @@ fn beyond(r: Rect, outer: u32, nodes: &[NodeGpu]) -> Rect {
     if empty(r) { EMPTY } else { placed(r, r, outer, nodes) }
 }
 
+// n 块放在 [n, 2n)，无需向上补成二次幂。这里只求并集，不依赖左右顺序。
+fn parent_rect(parents: &[Rect], leaves: &[Rect], i: usize) -> Rect {
+    let get = |k: usize| if k < leaves.len() { parents[k] } else { leaves[k - leaves.len()] };
+    union(get(i * 2), get(i * 2 + 1))
+}
+
+fn update_chunk(key: &mut FlatKey, leaves: &mut [Rect], parents: &mut [Rect], chunk: usize, rect: Rect) {
+    if leaves.is_empty() {
+        key.whole = rect;
+        return;
+    }
+    if leaves[chunk] == rect { return; }
+    leaves[chunk] = rect;
+    let mut i = (leaves.len() + chunk) / 2;
+    while i > 0 {
+        let r = parent_rect(parents, leaves, i);
+        if parents[i] == r { break; }
+        parents[i] = r;
+        i /= 2;
+    }
+    key.whole = parents[1];
+}
+
 impl Painted {
+    pub(super) fn build_bounds(&mut self, keys: &[FlatKey]) {
+        self.parents.resize(self.flat_chunks.len(), EMPTY);
+        for key in keys {
+            let leaves = &self.flat_chunks[key.chunks.clone()];
+            let parents = &mut self.parents[key.chunks.clone()];
+            for i in (1..leaves.len()).rev() {
+                parents[i] = parent_rect(parents, leaves, i);
+            }
+        }
+    }
+
+    pub(super) fn patch_bounds(&mut self, key: &mut FlatKey, usage: &FlatUse, moves: &[(u32, Rect, Rect)]) {
+        if moves.is_empty() { return; }
+        let bounds = &mut self.flat_bounds[key.cached.clone()];
+        let leaves = &mut self.flat_chunks[key.chunks.clone()];
+        let parents = &mut self.parents[key.chunks.clone()];
+        let layer = usage.layer.borrow();
+        let mut rest = moves;
+        while let Some(&(first, ..)) = rest.first() {
+            let chunk = (first - key.range.start) as usize / flat::CHUNK_SIZE;
+            let start = chunk * flat::CHUNK_SIZE;
+            let end = (start + flat::CHUNK_SIZE).min(key.range.len());
+            let limit = key.range.start + end as u32;
+            while let Some(&(k, _, rect)) = rest.first() {
+                if k >= limit { break; }
+                if !bounds.is_empty() {
+                    bounds[(k - key.range.start) as usize] = rect;
+                }
+                rest = &rest[1..];
+            }
+            // 逐图元缓存用完的段只重算动过的块，最多 64 个图元。
+            let rect = if bounds.is_empty() {
+                let from = key.range.start as usize + start;
+                layer.insts[from..limit as usize].iter().fold(EMPTY, |r, inst| {
+                    union(r, flat::inst_rect(inst, &layer.nodes, &layer.clips, &layer.paints))
+                })
+            } else {
+                bounds[start..end].iter().copied().fold(EMPTY, union)
+            };
+            update_chunk(key, leaves, parents, chunk, rect);
+        }
+    }
+
+    /// 大段滚动不生成逐图元的移动记录。只更新相交块，保留其他段的索引和缓存。
+    pub(super) fn refresh_range(&mut self, key: &mut FlatKey, usage: &FlatUse, range: std::ops::Range<u32>) {
+        let a = range.start.max(key.range.start);
+        let b = range.end.min(key.range.end);
+        if a >= b { return; }
+        let layer = usage.layer.borrow();
+        let bounds = &mut self.flat_bounds[key.cached.clone()];
+        let leaves = &mut self.flat_chunks[key.chunks.clone()];
+        let parents = &mut self.parents[key.chunks.clone()];
+        let first = (a - key.range.start) as usize / flat::CHUNK_SIZE;
+        let last = (b - 1 - key.range.start) as usize / flat::CHUNK_SIZE;
+        for chunk in first..=last {
+            let start = chunk * flat::CHUNK_SIZE;
+            let end = (start + flat::CHUNK_SIZE).min(key.range.len());
+            let base = key.range.start as usize;
+            let mut rect = EMPTY;
+            for (i, inst) in layer.insts[base + start..base + end].iter().enumerate() {
+                let r = flat::inst_rect(inst, &layer.nodes, &layer.clips, &layer.paints);
+                if !bounds.is_empty() { bounds[start + i] = r; }
+                rect = union(rect, r);
+            }
+            update_chunk(key, leaves, parents, chunk, rect);
+        }
+    }
+
     pub fn regions(&mut self) -> &mut Vec<Region> {
         &mut self.tiles.regions
     }

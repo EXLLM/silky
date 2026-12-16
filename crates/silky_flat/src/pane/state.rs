@@ -466,6 +466,10 @@ impl Pane {
         result
     }
 
+    pub(crate) fn pending_ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.surface_ticks.keys().copied()
+    }
+
     pub fn take_surface_tick(&mut self, id: TickHandle) -> Option<bool> {
         self.surface_ticks.remove(&id.0)
     }
