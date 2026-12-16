@@ -9,6 +9,9 @@ use silky_flat::*;
 
 use super::{Studio, Tab, ACT_SHOWN};
 use crate::ai::prompt::{self, Source};
+use crate::data::card_import;
+use crate::data::outfile;
+use crate::data::prompt_io;
 use crate::data::store::{
     avatar_dir, now_ms, ApiProfile, CharacterCard, GlobalPrompt, GreetingMode, GroupCard, GroupMode, GroupPace, GroupSight, ParamKind,
     Project, Recognizer, Settings, Store, WorldEntry, PARAMS,
@@ -118,9 +121,9 @@ impl Studio {
                 }
                 let e = s.world.iter().find(|e| e.id == self.world);
                 if let Some(e) = e {
-                    (name, body, keys) = (e.name.clone(), e.text.clone(), e.keys.join(", "));
+                    (name, body, keys) = (e.name.clone(), e.text.clone(), e.keys.clone());
                 }
-                self.keys2.put(&e.map_or(String::new(), |e| e.keys2.join(", ")));
+                self.keys2.put(e.map_or("", |e| e.keys2.as_str()));
                 self.chance.put(&e.and_then(|e| e.chance).map_or(String::new(), |c| c.to_string()));
                 self.depth.put(&e.and_then(|e| e.depth).map_or(String::new(), |d| d.to_string()));
                 let n = |v: u32| if v == 0 { String::new() } else { v.to_string() };
@@ -288,9 +291,7 @@ impl Studio {
                 });
             }
             Tab::World => {
-                // 一行填几条：逗号、顿号隔开（导入时分开存的关键词，在这里编辑后也照这个规矩拆）
-                let keys = prompt::split_keys(&self.keys.text).map(str::to_owned).collect::<Vec<String>>();
-                let keys2 = prompt::split_keys(&self.keys2.text).map(str::to_owned).collect::<Vec<String>>();
+                let (keys, keys2) = (self.keys.text.clone(), self.keys2.text.clone());
                 // 概率：空着或写了 100 以上是总会触发；写错了不改
                 let chance = match self.chance.text.trim() {
                     "" => Some(None),
@@ -312,7 +313,7 @@ impl Studio {
                     o.budget = o_budget.map_or(o.budget, Option::unwrap_or_default);
                     if let Some(e) = s.world.iter_mut().find(|e| e.id == world) {
                         (e.name, e.text, e.keys, e.keys2, e.group) = (name, body, keys, keys2, group);
-                        e.scan_depth = scan.unwrap_or(e.scan_depth).map(|d| d.clamp(1, crate::ai::world::MAX_SCAN_MSGS as u32));
+                        e.scan_depth = scan.unwrap_or(e.scan_depth).map(|d| d.max(1));
                         e.sticky = sticky.map_or(e.sticky, Option::unwrap_or_default);
                         e.cooldown = cooldown.map_or(e.cooldown, Option::unwrap_or_default);
                         e.delay = delay.map_or(e.delay, Option::unwrap_or_default);
@@ -513,10 +514,6 @@ impl Studio {
         Self::update(store, |s| {
             avatar = s.character(id).map_or(String::new(), |c| c.avatar.clone());
             s.characters.retain(|c| c.id != id);
-            // 只给这个角色用的世界树子树、正则脚本跟着删，不留死节点；绑到别的角色上的节点照旧（升到根）
-            let own: std::collections::HashSet<u64> = prompt::character_world(&s.world, id).iter().map(|e| e.id).collect();
-            s.world.retain(|e| !own.contains(&e.id));
-            s.regex.retain(|r| r.character != id);
             for g in &mut s.groups {
                 g.members.retain(|&m| m != id);
             }
@@ -1028,6 +1025,104 @@ impl Studio {
         }
         self.commit(store, fx);
     }
+
+    /// 导出这个对话的提示词：全局提示词，加上它所属的项目与角色
+    pub(super) fn export_conversation(w: &mut World, fx: &mut Fx<World>) {
+        let s = &w.store.settings;
+        let (project, character, _) = w.chat.scope();
+        let text = prompt_io::conversation(s, s.project(project), s.character(character));
+        w.studio.save_prompts(text, tr("对话提示词.json").to_owned(), fx);
+    }
+
+    /// 导出一张角色卡的提示词
+    pub(super) fn export_character(&mut self, store: &Store, fx: &mut Fx<World>) {
+        let s = &store.settings;
+        let Some(c) = s.character(self.character) else {
+            return;
+        };
+        let name = trf("角色卡-{}.json", &[&outfile::safe_name(&c.name).unwrap_or_else(|| tr("未命名").to_owned())]);
+        let text = prompt_io::character(c);
+        self.save_prompts(text, name, fx);
+    }
+
+    /// 写进输出目录（和 AI 输出的文件同一处，手机上交给系统的“下载”），不覆盖已有的
+    fn save_prompts(&mut self, text: String, name: String, fx: &mut Fx<World>) {
+        let post = fx.post();
+        self.io_task = Some(fx.spawn(async move {
+            let note = outfile::save_and_export(&post, name, Ok(text.into_bytes())).await;
+            post.send(move |w: &mut World, _| w.studio.io_note = Some(note.into()));
+        }));
+    }
+
+    /// 选一个提示词文件导入。新建，不覆盖
+    pub(super) fn import_prompts(&mut self, fx: &mut Fx<World>) {
+        let picked = fx.pick(Pick::File, tr("导入"));
+        let post = fx.post();
+        self.io_task = Some(fx.spawn(async move {
+            let Ok(Some(paths)) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = post.bg(async move { read_import(&path) }).await;
+            post.send(move |w: &mut World, _| {
+                let note = match res {
+                    Ok(Imported::Prompts(file)) => Self::apply_import(file, &mut w.store).into(),
+                    Ok(Imported::Card(card, avatar)) => Self::apply_card(card, avatar, &mut w.store).into(),
+                    Err(e) => e.into(),
+                };
+                w.studio.io_note = Some(note);
+            });
+        }));
+    }
+
+    /// 把读进来的提示词加进设置，返回给用户看的一句话
+    fn apply_import(file: prompt_io::PromptFile, store: &mut Store) -> String {
+        // 编号要一个不少地留出来：之后新建的东西不能撞上它们
+        let need = file.items() as u64;
+        let first = store.next_item_id();
+        for _ in 1..need {
+            store.next_item_id();
+        }
+        // apply 从 base + 1 起编号：第一个就是 first
+        let base = first - 1;
+        let mut added = prompt_io::Added::default();
+        Self::update(store, |s| added = prompt_io::apply(s, file, base));
+        let mut parts = Vec::new();
+        if added.global > 0 {
+            parts.push(trf("全局提示词 {} 条", &[&added.global]));
+        }
+        if added.project {
+            parts.push(tr("项目 1 个").to_owned());
+        }
+        if added.character {
+            parts.push(tr("角色卡 1 张").to_owned());
+        }
+        if parts.is_empty() { tr("文件里的提示词都是空的，没有导入").to_owned() } else { trf("已导入：{}", &[&(parts.join(tr("，")))]) }
+    }
+
+    /// 把读进来的 SillyTavern 角色卡加进设置，返回给用户看的一句话
+    fn apply_card(card: card_import::StCard, avatar: String, store: &mut Store) -> String {
+        let first = store.next_item_id();
+        for _ in 1..card.items() {
+            store.next_item_id();
+        }
+        let (name, more) = (card.name.clone(), card.greetings.len());
+        let mut added = card_import::Added::default();
+        Self::update(store, |s| added = card_import::apply(s, card, first - 1, avatar));
+        let mut note = trf("已导入角色卡：{}", &[&name]);
+        if added.book > 0 {
+            note.push_str(&trf("，世界书 {} 条（在世界树里，只对这个角色生效）", &[&added.book]));
+        }
+        if added.regex > 0 {
+            note.push_str(&trf("，正则脚本 {} 条", &[&added.regex]));
+        }
+        if more > 0 {
+            note.push_str(&trf("，备选开场白 {} 条", &[&more]));
+        }
+        note
+    }
 }
 
 /// 媒体框的状态：识别模型的四个输入（见 settings 的 Recognizer）
@@ -1036,6 +1131,31 @@ pub(super) struct RecogFields {
     pub(super) key: Edit,
     pub(super) model: Edit,
     pub(super) prompt: Edit,
+}
+
+/// 导入的文件读出来是什么
+enum Imported {
+    Prompts(prompt_io::PromptFile),
+    /// SillyTavern 角色卡，以及从卡的图片复制进数据目录的头像（JSON 卡与头像导入失败时为空串）
+    Card(card_import::StCard, String),
+}
+
+/// 读导入的文件：Silky 的提示词文件，或 SillyTavern 的角色卡（JSON、PNG）。太大、读不了、哪种都不是都报错
+fn read_import(path: &std::path::Path) -> Result<Imported, String> {
+    // 大小以实际读到的为准：管道一类文件报告的大小是 0，读起来却没完没了
+    let bytes = silky_rig::read_limited(path, card_import::MAX_BYTES, tr("导入的文件"))?;
+    if card_import::is_png(&bytes) {
+        let card = card_import::parse(&bytes)?;
+        // 卡本身那张图当头像；图坏了也照样导入卡，用默认头像
+        let avatar = import_avatar(path.to_path_buf(), 0).unwrap_or_default();
+        return Ok(Imported::Card(card, avatar));
+    }
+    if bytes.len() as u64 <= prompt_io::MAX_BYTES {
+        if let Ok(file) = String::from_utf8(bytes.clone()).map_err(drop).and_then(|t| prompt_io::parse(&t).map_err(drop)) {
+            return Ok(Imported::Prompts(file));
+        }
+    }
+    card_import::parse(&bytes).map(|card| Imported::Card(card, String::new())).map_err(|_| tr("不是提示词文件，也不是 SillyTavern 角色卡").to_owned())
 }
 
 /// 头像复制进数据目录。每张角色卡的文件名不同：avatar::import 的文件名里带时间戳

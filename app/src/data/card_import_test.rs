@@ -49,7 +49,7 @@ fn v2_json_fills_card_book_and_regex() {
     let names: Vec<&str> = card.book.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["馆长", "禁书"]);
     assert!(card.book[0].off && card.book[0].constant);
-    assert_eq!(card.book[1].keys, ["禁书区"]);
+    assert_eq!(card.book[1].keys, "禁书区");
     assert_eq!(card.regex.len(), 1);
     assert_eq!(card.items(), 1 + 3 + 1);
 
@@ -109,9 +109,9 @@ fn book_entry_options_follow_convert_character_book() {
     .unwrap();
     assert_eq!(c.greetings, ["只有一条"], "写成字符串的备选开场白也认");
     let (a, b) = (&c.book[0], &c.book[1]);
-    assert_eq!((a.keys2.as_slice(), a.logic, a.depth, a.role, a.chance), (&["s1".to_owned(), "s2".to_owned()][..], KeyLogic::NotAny, Some(3), PresetRole::User, Some(40)));
+    assert_eq!((a.keys2.as_str(), a.logic, a.depth, a.role, a.chance), ("s1, s2", KeyLogic::NotAny, Some(3), PresetRole::User, Some(40)));
     assert!(a.case_sensitive && !a.whole_word, "null 用 SillyTavern 的全局默认：关");
-    assert_eq!((b.keys2.as_slice(), b.depth, b.chance), (&[][..], None, None), "selective 关着不看次要关键词；不用概率时总是触发");
+    assert_eq!((b.keys2.as_str(), b.depth, b.chance), ("", None, None), "selective 关着不看次要关键词；不用概率时总是触发");
 }
 
 #[test]
@@ -134,18 +134,6 @@ fn book_entry_recursion_groups_and_timed_effects() {
 fn book_entries_without_enabled_are_off() {
     let c = parse(r#"{"spec":"chara_card_v2","data":{"name":"a","character_book":{"entries":[{"keys":["k"],"content":"c"}]}}}"#.as_bytes()).unwrap();
     assert!(c.book[0].off, "同 SillyTavern：disable = !enabled");
-}
-
-/// 世界书的关键词是数组，一条是一条：带逗号、正则写法的照原样，不拆散
-#[test]
-fn keys_stay_one_per_piece() {
-    let c = parse(
-        r#"{"spec":"chara_card_v2","data":{"name":"a","character_book":{"entries":[
-            {"keys":["Smith, J.","/gr(a|e)y/i"," "],"content":"c","enabled":true}]}}}"#
-            .as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(c.book[0].keys, ["Smith, J.", "/gr(a|e)y/i"], "带逗号的、正则的都原样，空白的不算");
 }
 
 #[test]

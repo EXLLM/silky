@@ -8,9 +8,8 @@
 //! 卡里的东西放到：名字、头像（卡本身那张图）→ 角色卡；system_prompt、description、personality、scenario、mes_example、
 //! post_history_instructions → 角色卡的提示词（照 SillyTavern 的默认排法拼起来）；first_mes、alternate_greetings → 开场白与备选开场白
 //! （有备选的，新对话随机挑一条）；extensions.depth_prompt → 角色备注（插进对话记录的深度、口吻照卡里的）；
-//! character_book → 世界树里以角色命名、只给这个角色用的一个节点，条目挂在它下面（关键词一条是一条地存，
-//! /表达式/ 的正则写法也认；次要关键词、插入深度、概率、大小写、全词匹配照 SillyTavern 的 convertCharacterBook 读）。
-//! extensions.regex_scripts → 只在这个角色的对话里用的正则脚本。
+//! character_book → 世界树里以角色命名、只给这个角色用的一个节点，条目挂在它下面（次要关键词、插入深度、概率、大小写、全词匹配照
+//! SillyTavern 的 convertCharacterBook 读）；extensions.regex_scripts → 只在这个角色的对话里用的正则脚本。
 //! 这里只有纯函数，读文件在工作台里做
 
 use serde_json::Value;
@@ -48,8 +47,8 @@ pub(crate) struct StCard {
     pub(crate) extensions: Value,
 }
 
-/// 扩展字段里 Silky 自己读了的，不再原样留着。`world`（外部世界书的名字）没读：留着，导出时照写回去
-const USED_EXTENSIONS: [&str; 4] = ["depth_prompt", "regex_scripts", "talkativeness", "fav"];
+/// 扩展字段里 Silky 自己读了的，不再原样留着
+const USED_EXTENSIONS: [&str; 5] = ["depth_prompt", "regex_scripts", "world", "talkativeness", "fav"];
 
 /// 数字或写成字符串的数字（SillyTavern 的 talkativeness 两种都有）
 fn number(v: Option<&Value>) -> Option<f64> {
@@ -247,7 +246,7 @@ fn book_of(d: &Value) -> (String, Vec<WorldEntry>) {
             let name = [s(e, "comment"), s(e, "name")].into_iter().map(str::trim).find(|n| !n.is_empty()).map_or_else(|| keys.first().cloned().unwrap_or_default(), str::to_owned);
             let order = e.get("insertion_order").and_then(Value::as_i64).unwrap_or(0);
             // 次要关键词只在 selective 开着时算
-            let keys2 = if e.get("selective").and_then(Value::as_bool).unwrap_or(false) { list_of(e, "secondary_keys") } else { Vec::new() };
+            let keys2 = if e.get("selective").and_then(Value::as_bool).unwrap_or(false) { list_of(e, "secondary_keys").join(", ") } else { String::new() };
             let logic = KeyLogic::ALL.get(x("selectiveLogic").and_then(Value::as_u64).unwrap_or(0) as usize).copied().unwrap_or_default();
             // position 4 是插进对话记录（@depth），别的位置（角色前后、作者注释、示例前后）都和世界设定放在一起
             let deep = x("position").and_then(Value::as_u64) == Some(4);
@@ -258,8 +257,7 @@ fn book_of(d: &Value) -> (String, Vec<WorldEntry>) {
                 .map(|p| p as u8);
             Some((order, WorldEntry {
                 name,
-                // 关键词一条是一条地存：带逗号、/表达式/ 正则写法的都不拆散
-                keys,
+                keys: keys.join(", "),
                 text,
                 // 同 SillyTavern 的 convertCharacterBook：disable = !enabled，没写 enabled 的也是关着的
                 off: e.get("enabled").and_then(Value::as_bool) != Some(true),

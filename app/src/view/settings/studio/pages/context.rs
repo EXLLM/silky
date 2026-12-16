@@ -33,7 +33,7 @@ pub(super) fn world(w: &World, kit: &Kit, ui: &mut Ui<World>) {
                 } else if e.constant {
                     tr("常驻").to_owned()
                 } else {
-                    e.keys.join(", ")
+                    e.keys.clone()
                 };
                 let line = ui.styled(row().min_h(32.0).pad_l(10.0 + *depth as f32 * TREE_INDENT).pad_r(10.0).gap(10.0).center().round(6.0).pointer());
                 // 刚加的节点从上往下展开出来
@@ -66,7 +66,7 @@ pub(super) fn world(w: &World, kit: &Kit, ui: &mut Ui<World>) {
             labeled(ui, tr("名称"), |ui| kit.field(ui, 0, &s.name, tr("名称"), get_name, commit_on));
             labeled(ui, tr("关键词"), |ui| kit.field(ui, 0, &s.keys, tr("关键词，用逗号或顿号隔开"), get_keys, commit_on));
             labeled(ui, tr("次要关键词：关键词提到之后再看它们，留空不看"), |ui| kit.field(ui, 0, &s.keys2, tr("次要关键词，用逗号或顿号隔开"), get_keys2, commit_on));
-            if !e.keys2.is_empty() {
+            if !e.keys2.trim().is_empty() {
                 let labels = [tr("提到任意一个"), tr("没有全部提到"), tr("一个都没提到"), tr("全部提到")];
                 chip_row(kit, ui, KeyLogic::ALL.iter().position(|l| *l == logic), |ui| {
                     for (i, (l, label)) in KeyLogic::ALL.into_iter().zip(labels).enumerate() {
