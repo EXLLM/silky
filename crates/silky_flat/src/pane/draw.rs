@@ -325,8 +325,7 @@ impl Pane {
         );
     }
 
-    /// 字形原点量化到 1/4 设备像素（水平）、整像素（竖直；with_glyph_shift 里的位移部分为 1/4 像素）。
-    /// 返回的是取整后的原点：亚像素的零头由栅格化把轮廓往右、往下挪（见 Typesetter::rasterize）
+    /// 按静止位置取块，平移的零头留给着色器或模糊精灵，避免运动中反复换亚像素档。
     pub(super) fn glyph_params(&self, origin: Point<Px>, glyph: &Glyph) -> (GlyphKey, f32, f32) {
         let (font_id, glyph_id, font_size, emoji) =
             (glyph.font, glyph.id, glyph.size, glyph.ink.is_none());
@@ -337,26 +336,15 @@ impl Pane {
         } else {
             f32::from(SUBPIXEL_STEPS)
         };
-        let qx = fast_floor(ox * variants + 0.5) / variants;
-        let floor = fast_floor(qx);
-        let variant = ((qx - floor) * variants) as u8;
-        let shift = self.at.glyph_shift;
-        let (iy, vy) = if shift == 0.0 {
-            (round_row(oy), 0)
-        } else {
-            // 与着色器里按层的平移挪相位（shaders.wgsl 的 vs_main）同一种取整
-            let y = round_row(oy - shift) + (shift * variants).round_ties_even() / variants;
-            let iy = fast_floor(y);
-            (iy, (((y - iy) * variants) as u8).min(SUBPIXEL_STEPS - 1))
-        };
+        let (ix, iy, variant) = glyph_position(ox, oy, self.at.motion_x * s, self.at.glyph_shift, variants);
         let p = GlyphKey {
             font: font_id,
             glyph: glyph_id,
             size_bits: (font_size.0 * s).to_bits(),
             sub_x: variant.min(SUBPIXEL_STEPS - 1),
-            sub_y: vy,
+            sub_y: 0,
         };
-        (p, floor, iy)
+        (p, ix, iy)
     }
 
     pub fn draw_glyph(&mut self, origin: Point<Px>, glyph: Glyph) {
@@ -391,7 +379,7 @@ impl Pane {
             if shift != 0.0 {
                 // 位移不取整到 1/4 像素：相位带小数，同着色器里按层的平移挪（shaders.wgsl 的 vs_main、snap_phase）
                 let n = f32::from(ALL_PHASES);
-                let y = round_row(origin.y.0 * self.scale - shift) + shift;
+                let y = iy;
                 let q = (y - fast_floor(y)) * n;
                 let q = if (q - q.round()).abs() < 1e-3 {
                     q.round()
@@ -884,6 +872,14 @@ pub(crate) fn fast_ceil(v: f32) -> f32 {
     if t < v { t + 1.0 } else { t }
 }
 
+/// 在设备像素坐标中分离静止字形的水平相位和连续位移。
+#[inline]
+fn glyph_position(x: f32, y: f32, dx: f32, dy: f32, variants: f32) -> (f32, f32, u8) {
+    let qx = fast_floor((x - dx) * variants + 0.5) / variants;
+    let ix = fast_floor(qx);
+    (ix + dx, round_row(y - dy) + dy, ((qx - ix) * variants) as u8)
+}
+
 /// 字形的基线落在哪一行设备像素：正好半个像素的往上一行。整体平移整数个像素时结果跟着平移（同 geometry.rs 的 round_edge）；
 /// 平移中的字减回静止位置时带着浮点误差，离半个像素不到 1/64 的都算正好，落定前一帧不会跳 1px
 #[inline]
@@ -916,6 +912,19 @@ mod edge_tests {
 #[cfg(test)]
 mod rounding_tests {
     use super::*;
+
+    #[test]
+    fn glyph_motion_preserves_fractional_offsets() {
+        for variants in [1.0, 4.0] {
+            let (x, y) = (-2.25, 8.5);
+            let (ix, iy, phase) = glyph_position(x, y, 0.0, 0.0, variants);
+            for step in -96..=96 {
+                let dx = step as f32 / 64.0;
+                let dy = -dx * 0.75;
+                assert_eq!(glyph_position(x + dx, y + dy, dx, dy, variants), (ix + dx, iy + dy, phase));
+            }
+        }
+    }
 
     #[test]
     pub(super) fn fast_rounding_matches_std() {

@@ -86,7 +86,7 @@ struct BlurredVarying {
     @location(3) @interpolate(flat) params: vec4<f32>,
     @location(4) @interpolate(flat) clip: vec4<f32>,
     @location(5) @interpolate(flat) kind: f32,
-    // 放大倍数大于 1（B 每个纹素对应不止一个设备像素）
+    // 三次 B 样条的混合权重
     @location(6) @interpolate(flat) upscale: f32,
     @location(7) @interpolate(flat) edge: vec4<f32>,
 }
@@ -126,7 +126,8 @@ fn vs_blurred(@builtin(vertex_index) vertex_id: u32, inst: BlurredInst) -> Blurr
     out.clip = vec4<f32>(max(clip.xy, node.clip.xy), min(clip.zw, node.clip.zw));
     out.kind = inst.kind;
     out.edge = merge_edges(node.edge, shift_edge(inst.edge, d.y));
-    out.upscale = select(0.0, 1.0, inst.map.x < 0.99 || inst.map.z < 0.99);
+    // 字形缩放回原大小时平滑退回双线性，避免切换滤波器时笔画突然变锐。
+    out.upscale = 1.0 - smoothstep(0.8, 1.0, min(inst.map.x, inst.map.z));
     if (out.clip.x >= out.clip.z || out.clip.y >= out.clip.w || out.color.a * out.params.y <= 0.0 || out.params.x <= 0.0) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -180,10 +181,13 @@ fn fs_blurred(input: BlurredVarying) -> @location(0) vec4<f32> {
         discard;
     }
     var sample: vec4<f32>;
-    if (input.upscale > 0.5) {
+    if (input.upscale >= 1.0) {
         sample = tap_bicubic(input.texel, input.region);
     } else {
         sample = tap(input.texel, input.region);
+        if (input.upscale > 0.0) {
+            sample = mix(sample, tap_bicubic(input.texel, input.region), input.upscale);
+        }
     }
     let gain = input.params.x;
     let k = input.params.y * fade;

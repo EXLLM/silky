@@ -1592,3 +1592,41 @@ fn vn_zoom_has_no_seam_and_rewraps_smoothly() {
         assert!(second[..8].iter().any(|&n| n > full / 8 && n < full / 2), "换下去的字没有渐渐滑进来：{second:?}");
     });
 }
+
+/// 同一虚拟帧时刻对照开关效果，避免截图耗时影响动画进度。
+#[test]
+#[ignore = "需要 GPU，设置 SILKY_MOTION_FRAMES 可保存中间帧"]
+fn motion_blur_drawer_preview() {
+    let capture = |enabled| Headless::with_virtual_time(|| {
+        let t = Test::new(1.0, (W, H), move |s| s.page.motion_blur = enabled);
+        let mut shots = Vec::new();
+        for (side, key) in [("left", "a"), ("right", "d")] {
+            t.press(key, true, None);
+            let dir = std::env::var("SILKY_MOTION_FRAMES").ok();
+            let frames = if dir.is_some() { 100 } else { 36 };
+            for i in 0..frames {
+                t.run(8);
+                let compare = i < 36 && i % 3 == 2;
+                if !compare && dir.is_none() { continue; }
+                let (w, d) = t.shot().expect("抽屉离屏画面");
+                if let Some(dir) = &dir {
+                    let h = d.len() as u32 / (w * 4);
+                    image::save_buffer(format!("{dir}/{side}-{enabled}-{i}.png"), &d, w, h, image::ExtendedColorType::Rgba8).unwrap();
+                }
+                if compare { shots.push(d); }
+            }
+            t.settle();
+            assert!(t.open_now()[usize::from(side == "right")]);
+            t.press("escape", false, None);
+            t.settle();
+            assert!(!t.h.frame_pending());
+        }
+        shots
+    });
+    let (off, on) = (capture(false), capture(true));
+    for (i, (a, b)) in off.iter().zip(on).enumerate() {
+        let changed = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x[0].abs_diff(y[0]) > 8).count();
+        eprintln!("frame {i}: {changed} pixels changed");
+        if i % 12 == 4 { assert!(changed > 1000); }
+    }
+}

@@ -24,6 +24,7 @@ pub mod custom;
 mod context;
 mod damage;
 mod draw;
+mod exposure;
 mod flat;
 mod globals;
 mod mips;

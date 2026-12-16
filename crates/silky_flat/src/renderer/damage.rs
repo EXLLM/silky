@@ -218,7 +218,7 @@ fn items(batches: &[Batch]) -> Vec<Item> {
 }
 
 /// 图元画到的范围（设备像素，挪过、裁过）
-fn instance_rect(i: &Instance, nodes: &[NodeGpu]) -> Rect {
+pub(super) fn instance_rect(i: &Instance, nodes: &[NodeGpu]) -> Rect {
     let [x, y, w, h] = i.bounds;
     let grow = match i.params[0] {
         k if k == kind::SHADOW => 3.0 * i.params[1] + 1.0,
@@ -228,7 +228,7 @@ fn instance_rect(i: &Instance, nodes: &[NodeGpu]) -> Rect {
     placed([x - grow, y - grow, x + w + grow, y + h + grow], i.clip, i.node, nodes)
 }
 
-fn blur_rect(b: &BlurSprite, nodes: &[NodeGpu]) -> Rect {
+pub(super) fn blur_rect(b: &BlurSprite, nodes: &[NodeGpu]) -> Rect {
     let (x, y) = (b.bounds.x, b.bounds.y);
     placed([x - 2.0, y - 2.0, x + b.bounds.width + 2.0, y + b.bounds.height + 2.0], b.clip, b.node, nodes)
 }

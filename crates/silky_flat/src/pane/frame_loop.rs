@@ -7,6 +7,31 @@ use crate::*;
 
 use super::*;
 
+/// 首次取帧失败立即补画，连续失败逐步延长等待。输入触发的重画仍可提前恢复。
+#[derive(Default)]
+pub(super) struct SurfaceRetry {
+    failures: u8,
+    due: Option<Instant>,
+}
+
+impl SurfaceRetry {
+    fn failed(&mut self, now: Instant) -> Option<Instant> {
+        if self.due.is_some() {
+            return None;
+        }
+        self.failures = (self.failures + 1).min(7);
+        if self.failures == 1 {
+            return Some(now);
+        }
+        self.due = Some(now + Duration::from_millis(16 << (self.failures - 2)));
+        self.due
+    }
+
+    fn wake(&mut self, at: Instant) -> bool {
+        self.due.take_if(|due| *due == at).is_some()
+    }
+}
+
 impl Pane {
     pub(crate) fn draw(&mut self, rt: &mut Rt) {
         if self.removed || self.screen.is_none() {
@@ -82,19 +107,19 @@ impl Pane {
 
         let tree_done = Instant::now();
         let size = self.platform.device_size();
-        let mut skip_parked = false;
-        let mut skip_retry = false;
+        let mut skipped = None;
         if let Some(r) = self.renderer.as_mut() {
             r.resize(size);
+            r.set_motion_blur(self.motion_blur);
             let clear = clear_color(self.transparent && r.is_transparent(), self.opaque_clear);
             let platform = &self.platform;
             match r.draw(&mut self.rendered.scene, &self.motion.values, frame_time, &mut self.atlas, clear, ahead, self.uploaded, || pre_present(&**platform)) {
                 DrawOutcome::Skipped { retry } => {
                     self.redraw = true;
-                    skip_retry = retry && !self.skip_retried;
-                    skip_parked = !skip_retry;
+                    skipped = Some(retry);
                 }
                 DrawOutcome::Presented => {
+                    self.redraw |= r.has_trails();
                     // 图传上去了：表不再抓着解码出来的像素
                     if !std::mem::replace(&mut self.uploaded, true) {
                         if let Some(root) = &mut self.screen {
@@ -104,7 +129,9 @@ impl Pane {
                 }
             }
         }
-        self.skip_retried = skip_retry;
+        if skipped != Some(true) {
+            self.surface_retry = SurfaceRetry::default();
+        }
         if crate::renderer::profile::enabled() {
             crate::renderer::profile::frame(update.then(|| tree_done - began), tree_done.elapsed());
         }
@@ -123,8 +150,25 @@ impl Pane {
             self.update_ime(rt);
             self.notify_focus_changes(rt);
         }
+        // 不能只靠动画或下次输入带来重画，静止画面也要补上最后一次更新。
+        if skipped == Some(true) {
+            self.chain_next = false;
+            let now = crate::frame_clock::wall_now();
+            match self.surface_retry.failed(now) {
+                Some(at) if at == now => self.platform.request_frame(),
+                Some(at) => wake_at(rt, at, move |w| {
+                    if w.surface_retry.wake(at) {
+                        w.platform.request_frame();
+                    }
+                    None
+                }),
+                None => {}
+            }
+            self.trim_when_idle(rt);
+            return;
+        }
         // 动着的表、还在走的层、重放：接着要帧
-        let more = (self.redraw && !skip_parked) || self.content_pending() || (self.full && !self.atlas_retried) || self.motion_live;
+        let more = (self.redraw && skipped.is_none()) || self.content_pending() || (self.full && !self.atlas_retried) || self.motion_live;
         let replay = self.rendered.replays();
         let paced = self.rendered.replay_every().filter(|_| replay && !more);
         self.chain_next = more || (replay && paced.is_none());
@@ -336,4 +380,24 @@ fn wake_at(rt: &mut Rt, at: Instant, mut step: impl FnMut(&mut Pane) -> Option<I
             }
         })
         .detach();
+}
+
+#[test]
+fn surface_retry_recovers_without_input_and_limits_wakeups() {
+    let mut retry = SurfaceRetry::default();
+    let mut now = Instant::now();
+    assert_eq!(retry.failed(now), Some(now));
+    for ms in [16, 32, 64, 128, 256, 512, 512] {
+        let at = now + Duration::from_millis(ms);
+        assert_eq!(retry.failed(now), Some(at));
+        assert_eq!(retry.failed(now), None);
+        assert!(retry.wake(at));
+        now = at;
+    }
+    let stale = retry.failed(now).unwrap();
+    retry = SurfaceRetry::default(); // 定时器到点前已经画成功
+    assert_eq!(retry.failed(now), Some(now));
+    let next = retry.failed(now).unwrap();
+    assert!(!retry.wake(stale));
+    assert!(retry.wake(next));
 }

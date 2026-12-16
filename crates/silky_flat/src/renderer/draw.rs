@@ -93,7 +93,12 @@ impl Renderer {
                 }
             }
         }
-        let plan = if self.present.is_some() { self.plan(scene, &batches, nodes, clear, viewport, replay) } else { Plan::WHOLE };
+        let exposure = self.exposure.as_mut().and_then(|e| e.prepare(scene, &batches, nodes, now, viewport));
+        // 时间核本身会变，不能复用上一帧含有尾迹的局部重绘结果。
+        let plan = if exposure.is_some() {
+            self.painted.forget();
+            Plan::WHOLE
+        } else if self.present.is_some() { self.plan(scene, &batches, nodes, clear, viewport, replay) } else { Plan::WHOLE };
         lap.lap(profile::Phase::Plan);
         let damage = plan.region;
         let mut regions = std::mem::take(self.painted.regions());
@@ -120,6 +125,9 @@ impl Renderer {
         }
         // 这一帧里已经拷过背景的自定义绘制（第二轮画到它时不再拷）
         let mut backdrops_done: Vec<usize> = Vec::new();
+        let flats = exposure.as_ref().map_or(scene.flats.as_slice(), |f| &f.flats);
+        let batches = exposure.as_ref().map_or(batches.as_ref(), |f| &f.batches);
+        let mut runs = exposure.iter().flat_map(|f| f.runs.iter()).peekable();
         while !plan.nothing() {
             // 画到下一个要背景的自定义绘制（或要存档的地方）为止
             let load = if first && damage.is_none() && plan.start == 0 {
@@ -129,7 +137,22 @@ impl Renderer {
             };
             let wipe = damage.is_some() && plan.start == 0 && first;
             first = false;
-            let (next_b, stop) = self.record_main_pass(&mut encoder, view, load, wipe, &regions, viewport, clear, scene, nodes, &batches, b, save, &backdrops_done, device, queue, stride);
+            let limit = runs.peek().map_or(batches.len(), |r| r.start);
+            let (next_b, stop) = self.record_main_pass(&mut encoder, view, load, wipe, &regions, viewport, clear, scene, flats, nodes, &batches[..limit], b, save, &backdrops_done, device, queue, stride);
+            if stop.is_none() && next_b == limit && let Some(run) = runs.next() {
+                b = run.end;
+                let Some(rect) = exposure.as_ref().unwrap().rect(run, scene, nodes, viewport) else { continue };
+                // 要背景的曝光层总从该批次开始。先拷主目标，再把滤镜结果画进透明层。
+                if let Batch::Custom { index } = batches[run.start]
+                    && self.copyable && scene.customs[index].draw.backdrop() {
+                    self.draw_backdrop(&mut encoder, target_tex, device, queue, scene, nodes, index, frame_no, gpu.scratch_format);
+                    backdrops_done.push(index);
+                }
+                let source = self.exposure.as_mut().unwrap().gpu.get_or_insert_with(|| exposure::gpu::Gpu::new(device, self.render_format, viewport)).source.clone();
+                self.record_main_pass(&mut encoder, &source, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), false, &regions, viewport, clear, scene, flats, nodes, &batches[..b], run.start, None, &backdrops_done, device, queue, stride);
+                self.exposure.as_ref().unwrap().gpu.as_ref().unwrap().composite(device, &mut encoder, view, &run.kernel, rect);
+                continue;
+            }
             b = next_b;
             if stop.is_none() && save.take_if(|at| *at == b).is_some() {
                 if let Some(p) = &mut self.present {
@@ -316,7 +339,7 @@ impl Renderer {
 
     /// 主渲染的一趟：画到下一个要背景的自定义绘制（或要存档的地方）为止。返回画到的批次号与停下的自定义绘制号
     #[allow(clippy::too_many_arguments)]
-    fn record_main_pass(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, wipe: bool, regions: &[damage::Region], viewport: [u32; 2], clear: crate::Srgba, scene: &Scene, nodes: &[NodeGpu], batches: &[Batch], mut b: usize, save: Option<usize>, backdrops_done: &[usize], device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, stride: u64) -> (usize, Option<usize>) {
+    fn record_main_pass(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, wipe: bool, regions: &[damage::Region], viewport: [u32; 2], clear: crate::Srgba, scene: &Scene, flats: &[crate::scene::FlatUse], nodes: &[NodeGpu], batches: &[Batch], mut b: usize, save: Option<usize>, backdrops_done: &[usize], device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, stride: u64) -> (usize, Option<usize>) {
         let mut stop: Option<usize> = None;
         let mut flat_ranges = std::mem::take(&mut self.scratch_flat_ranges);
         {
@@ -405,7 +428,7 @@ impl Renderer {
                             }
                         }
                         Batch::Flat { index } => {
-                            let f = &scene.flats[*index];
+                            let f = &flats[*index];
                             if let Some(d) = damage {
                                 self.painted.touching_flat_ranges(*index, f, nodes, d, &mut flat_ranges);
                             } else {

@@ -17,6 +17,7 @@ use super::paths::PathCache;
 use super::*;
 
 pub(crate) struct Renderer {
+    pub(super) exposure: Option<Box<super::exposure::Exposure>>,
     pub(super) gpu: Rc<GpuContext>,
     /// 离屏的渲染器（没有窗口）没有表面
     pub(super) surface: Option<wgpu::Surface<'static>>,
@@ -255,6 +256,7 @@ impl Renderer {
             || both(|| Hot::new(device, || BlurRenderer::new(device, scratch_format, render_format, &globals_layout)), || float_target.then(|| Hot::new(device, || Present::new(device, format)))),
         );
         Ok(Self {
+            exposure: None,
             present_modes: caps.present_modes.clone(),
             mailbox,
             gpu: gpu.clone(),
@@ -333,6 +335,7 @@ impl Renderer {
     /// 抽屉虚化过的窗口里，背景拷贝、模糊的中间结果、浮点目标加起来有窗口像素数的好几倍乘 8 字节
     pub(crate) fn trim(&mut self) {
         self.backdrop.clear();
+        if let Some(e) = &mut self.exposure { e.gpu = None; }
         self.paths.trim();
         self.flats.trim();
         self.instances = None;

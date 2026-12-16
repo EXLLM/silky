@@ -863,6 +863,7 @@ impl ChatRoot {
         let refresh = fx.pane().frame_interval();
         self.stats.frame(refresh, fx.pane().frame_chained());
         let page = self.store.settings.page;
+        fx.pane().configure_motion_blur(page.motion_blur.then_some(page.motion_blur_params));
         // 先把定下的外观交给平台：换回跟随系统时平台当场重读系统的，下面取到的就是新的
         fx.set_color_scheme(match page.appearance {
             Appearance::System => ColorScheme::System,

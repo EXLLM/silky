@@ -455,6 +455,15 @@ pub(super) const EN: &[(&str, &str)] = &[
     ("投影强度（毛玻璃）", "Shadow strength (frosted glass)"),
     ("折射率", "Refractive index"),
     ("抽屉不透明度（抽屉没开玻璃时）", "Drawer opacity (when the drawer isn’t glass)"),
+    ("运动模糊与残影", "Motion blur and trails"),
+    ("强度调到 0 可单独关闭。两项合计超过 100% 时按比例分配。半强度速度越低，慢速滑动时效果越明显。", "Set either strength to 0 to turn it off. If the total exceeds 100%, the two strengths are scaled proportionally. Lower the speed at half strength for a stronger effect during slow movement."),
+    ("模糊强度", "Blur strength"),
+    ("曝光时间", "Exposure time"),
+    ("残影强度", "Trail strength"),
+    ("残影时长", "Trail duration"),
+    ("半强度速度", "Speed at half strength"),
+    ("动作模糊（含残影）", "Motion blur and trails"),
+    ("抽屉滑动和列表滚动时，沿运动轨迹留下逐渐消散的残影", "Leave fading trails as drawers slide and lists scroll"),
     ("抽屉顶开消息", "Drawers push messages"),
     ("按发送的先后，世界树按最近的消息匹配", "In sending order; the world tree matches against recent messages"),
     ("按类别", "By category"),
@@ -1548,5 +1557,6 @@ pub(super) const EN: &[(&str, &str)] = &[
 
 /// 带语境的条目（见 trc）：（语境，原文，译文）
 pub(super) const EN_CTX: &[(&str, &str, &str)] = &[
-    ("开关", "关闭", "Off"), ("开关", "开启", "On")
+    ("开关", "关闭", "Off"), ("开关", "开启", "On"),
+    ("材质选项", "毛玻璃", "Frost"),
 ];

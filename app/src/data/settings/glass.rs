@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trc};
 
 use super::*;
 
@@ -183,7 +183,7 @@ impl Material {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Solid => tr("实色"),
-            Self::Frost => tr("毛玻璃"),
+            Self::Frost => trc("材质选项", "毛玻璃"),
             Self::Liquid => tr("液态"),
             Self::Optic => tr("光学"),
             Self::Polar => tr("偏振光学"),

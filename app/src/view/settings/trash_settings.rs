@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use silky_flat::{block, col, row, ty, Rest, Skin, Type, Ui};
+use silky_flat::{block, col, row, ty, Px, Rest, Slab, Skin, Type, Ui};
 
 use super::page_settings::{BACK, BACK_ICON, BACK_TEXT, PAGE};
 use super::settings_panel::SettingsPanel;
@@ -11,7 +11,7 @@ use crate::data::store::now_ms;
 use crate::i18n::{tr, trf};
 use crate::view::chat::history_panel::relative_time;
 use crate::view::widgets::{ink::*, kit::*};
-use crate::view::widgets::icons::{icon_shown, Icon};
+use crate::view::widgets::icons::{icon_shown, paint_check, Icon};
 use crate::view::World;
 
 /// 彻底删除点过一次、等着再点一次的是哪个按钮
@@ -104,16 +104,30 @@ pub(super) fn page(w: &World, ui: &mut Ui<World>, kit: &Kit) {
         let now = now_ms();
         kit.framed(ui, &SELECT, |ui| {
             ui.node(&ROWS, 1, |ui| {
-                kit.list_bar(ui, Rest { on_click: true, ..Rest::default() });
+                kit.list_bar(ui, Rest { on_click: true, bounce: true, ..Rest::default() });
                 for c in &list {
                     let id = c.id;
                     let on = t.picked.contains(&id);
                     ui.node(&ROW, id, |ui| {
                         ui.cell(8.0);
                         ui.on_press(move |w, _| w.settings.pick_trashed(id));
-                        ui.node(&TICK[usize::from(on)], 0, |ui| {
-                            if on && icon_shown(Icon::Check) {
-                                ui.icon(&TICK_ICON, Icon::Check as u32, USER_FG);
+                        kit.row_selection(ui, on);
+                        // 用同一条可反向的过渡驱动蓝底和勾线，快速连点时从当前进度接着画。
+                        ui.draw(&TICK[usize::from(on)], 0, |d, pane| {
+                            let theme = crate::theme::current_theme();
+                            let progress = d.fill.a.clamp(0.0, 1.0);
+                            let fill = (progress / 0.72).min(1.0);
+                            let check = ((progress - 0.42) / 0.58).clamp(0.0, 1.0);
+                            let b = d.exact;
+                            if fill < 1.0 {
+                                let mut edge = theme.input_bd;
+                                edge.a *= 1.0 - fill * fill;
+                                pane.draw_slab(Slab::new(b).radii(Px(5.0)).rim(Px(1.5)).rim_color(edge));
+                            }
+                            if fill > 0.0 {
+                                let blue = b.inset(Px(9.0 * (1.0 - fill)));
+                                pane.draw_slab(Slab::new(blue).radii(Px(5.0 * fill)).fill(theme.accent));
+                                paint_check(pane, b.inset(Px(3.0)).at(), 12.0, theme.user_fg, check);
                             }
                         });
                         ui.node(&LINES, 1, |ui| {
@@ -148,10 +162,9 @@ static EMPTY_ICON: Skin = block().size(30.0, 30.0).fixed();
 static ROWS: Skin = col();
 static ROW: Skin = row().h(50.0).fixed().pad_xy(12.0, 0.0).center().gap(10.0).pointer();
 static TICK: [Skin; 2] = {
-    const T: Skin = row().size(18.0, 18.0).fixed().round(5.0).center().middle();
-    [T.border(1.5, EDGE), T.fill(ACCENT)]
+    const T: Skin = block().size(18.0, 18.0).fixed().ease(0.32);
+    [T.fill(CLEAR), T.fill(WHITE)]
 };
-static TICK_ICON: Skin = block().size(12.0, 12.0).fixed();
 static LINES: Skin = col().grow().min_w(0.0).gap(2.0);
 static TITLE: Type = ty(12.5, HEAD).medium().ellipsis();
 static SUB: Type = ty(11.5, MUTED).ellipsis();

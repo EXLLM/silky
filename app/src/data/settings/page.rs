@@ -456,6 +456,17 @@ impl RetargetCurve {
     }
 }
 
+// 渲染器不依赖 serde，配置缺项时沿用渲染器的默认值。
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "silky_flat::MotionBlur", default = "silky_flat::MotionBlur::default")]
+struct BlurParams {
+    blur: f64,
+    exposure_ms: f64,
+    trail: f64,
+    trail_ms: f64,
+    half_speed: f64,
+}
+
 /// 页面自定义：界面的外观与动画（设置 → 页面自定义）
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -490,6 +501,9 @@ pub(crate) struct PageSettings {
     pub(crate) shift: f32,
     /// 抽屉滑进来时把消息列表顶开（见 root.rs）
     pub(crate) drawer_push: bool,
+    pub(crate) motion_blur: bool,
+    #[serde(with = "BlurParams")]
+    pub(crate) motion_blur_params: silky_flat::MotionBlur,
     /// 浅色 / 深色 / 跟随系统；两种外观各一套颜色，页面自定义里调的是此刻用着的那一套（见 palette）
     pub(crate) appearance: Appearance,
     /// 弹簧的阶数（见 SpringOrder）
@@ -694,6 +708,8 @@ impl Default for PageSettings {
             dim: 0.0,
             shift: 70.0,
             drawer_push: true,
+            motion_blur: false,
+            motion_blur_params: Default::default(),
             appearance: Appearance::default(),
             spring_order: SpringOrder::default(),
             retarget_curve: RetargetCurve::default(),
@@ -867,6 +883,7 @@ impl PageSettings {
         }
         let d = Self::default();
         let cl = |v: f32, lo: f32, hi: f32, fb: f32| if v.is_finite() { v.clamp(lo, hi) } else { fb };
+        self.motion_blur_params = self.motion_blur_params.bounded();
         self.chat_blur_sigma = cl(self.chat_blur_sigma, 1.0, 60.0, d.chat_blur_sigma);
         self.vn_blur_sigma = cl(self.vn_blur_sigma, 1.0, 60.0, d.vn_blur_sigma);
         self.physics_speed = cl(self.physics_speed, 0.3, 3.0, d.physics_speed);
@@ -935,6 +952,20 @@ impl PageSettings {
 #[cfg(test)]
 mod spring_order_tests {
     use super::*;
+
+    #[test]
+    fn motion_blur_is_opt_in_and_persists() {
+        let old: PageSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.motion_blur);
+        assert_eq!(old.motion_blur_params, silky_flat::MotionBlur::default());
+        let custom: PageSettings = serde_json::from_str(r#"{"motion_blur_params":{"blur":0,"trail":65,"trail_ms":5000}}"#).unwrap();
+        let params = custom.loaded().motion_blur_params;
+        assert_eq!((params.blur, params.trail, params.trail_ms, params.exposure_ms), (0., 65., 160., 18.));
+        let saved = serde_json::to_string(&PageSettings { motion_blur: true, motion_blur_params: params, ..old }).unwrap();
+        let loaded = serde_json::from_str::<PageSettings>(&saved).unwrap();
+        assert!(loaded.motion_blur);
+        assert_eq!(loaded.motion_blur_params, params);
+    }
 
     /// 老的设置文件没有这一项、或写了认不出的值：都是三阶（与没有这个设置时一样）；二阶能读回来
     #[test]

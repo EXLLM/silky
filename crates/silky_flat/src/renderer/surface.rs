@@ -20,12 +20,9 @@ impl Renderer {
     pub(super) fn acquire(&mut self) -> AcquireOutcome {
         let Some(surface) = &self.surface else { return AcquireOutcome::Frame(FrameImage::Offscreen(self.offscreen_texture())) };
         match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => AcquireOutcome::Frame(FrameImage::Surface(f)),
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                drop(f);
-                self.configure();
-                AcquireOutcome::Retry
-            }
+            // Suboptimal 仍能呈现。部分驱动会一直返回它，丢掉就永远画不出来；尺寸改变时 resize 会重配。
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => AcquireOutcome::Frame(FrameImage::Surface(f)),
+            wgpu::CurrentSurfaceTexture::Timeout => AcquireOutcome::Retry,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.configure();
                 AcquireOutcome::Retry

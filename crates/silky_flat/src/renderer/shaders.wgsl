@@ -147,10 +147,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: Inst) -> V {
             b = vec4<f32>(lo, max(hi - lo, vec2<f32>(0.0)));
         }
     } else if (phased) {
-        if (fract(d.x) != 0.0) {
+        if (fract(bounds.x) != 0.0) {
             b = vec4<f32>(b.x - 2.0, b.y, b.z + 4.0, b.w);
         }
-    } else if ((k == K_MONO || k == K_COLOR || k == K_PATH) && (any(fract(d) != vec2<f32>(0.0)) || (k != K_PATH && inst.params.w > 0.5))) {
+    } else if ((k == K_MONO || k == K_COLOR || k == K_PATH) && (any(fract(bounds.xy) != vec2<f32>(0.0)) || (k != K_PATH && inst.params.w > 0.5))) {
         // 按亚像素平移的字形、路径重新取样（见 sample_moving），往外摊开不到两个像素：四边多铺 2 像素
         b = vec4<f32>(b.xy - vec2<f32>(2.0), b.zw + vec2<f32>(4.0));
     } else if (k == K_QUAD || k == K_IMAGE || k == K_GRADIENT) {
@@ -387,11 +387,11 @@ fn vs_flat(@builtin(vertex_index) vid: u32, inst: FlatInst) -> V {
         let m = shadow_reach(params.y);
         b = vec4<f32>(b.xy - vec2<f32>(m), b.zw + vec2<f32>(2.0 * m));
     } else if (phased) {
-        if (fract(d.x) != 0.0) {
+        if (fract(bounds.x) != 0.0) {
             b = vec4<f32>(b.x - 2.0, b.y, b.z + 4.0, b.w);
         }
     } else if (k == K_MONO || k == K_COLOR || k == K_PATH) {
-        if (any(fract(d) != vec2<f32>(0.0)) || params.w > 0.5) {
+        if (any(fract(bounds.xy) != vec2<f32>(0.0)) || params.w > 0.5) {
             b = vec4<f32>(b.xy - vec2<f32>(2.0), b.zw + vec2<f32>(4.0));
         }
     } else if (any(fract(b) != vec4<f32>(0.0))) {

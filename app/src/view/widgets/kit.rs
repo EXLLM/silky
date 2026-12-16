@@ -147,13 +147,13 @@ impl Kit {
     /// 横排选择条：items 是各项的字，选中的是 current
     #[track_caller]
     pub(in crate::view) fn segments<A: 'static>(&self, ui: &mut Ui<A>, items: &[&str], current: usize, f: impl Fn(&mut A, &mut Fx<'_, A>, usize) + Copy + 'static) {
-        self.segments_in(ui, &SEG_TRACK, items, Some(current).into(), f);
+        self.segments_in(ui, &SEG_TRACK, items, current.into(), f);
     }
 
     /// 矮一点的横排选择条：光标离开就回到选中的
     #[track_caller]
     pub(in crate::view) fn segments_low<A: 'static>(&self, ui: &mut Ui<A>, items: &[&str], current: usize, f: impl Fn(&mut A, &mut Fx<'_, A>, usize) + Copy + 'static) {
-        self.segments_in(ui, &SEG_LOW, items, Rest { at: Some(current), home: true, ..Rest::default() }, f);
+        self.segments_in(ui, &SEG_LOW, items, current.into(), f);
     }
 
     #[track_caller]
@@ -194,17 +194,16 @@ impl Kit {
         });
     }
 
-    /// 选择条的两条：灰条停在选中的那一项，换了选中的滑过去（与对话管理的一样）；亮条跟着光标，光标离开就滑回选中的，换了选中的也滑过去。各自可以是玻璃
-    /// 开了滑块物理的，到了最边上那一格带着速度撞上框的边、贴着压扁、弹回（见 Rest::hits）
+    /// 选择条只画一个滑块：亮条跟随光标，离开后回到选中项。关闭亮条时用灰条指示选中项。
     fn seg_bars<A: 'static>(&self, ui: &mut Ui<A>, bar: &'static Skin, rest: Rest) {
         let rest = Rest { hits: self.page.slider_physics, ..rest };
-        let paint =|g| move |d: &Drawn, w: &mut Pane| paint_glass_fill(w, g, d.bounds, SEG_RADIUS);
-        if self.page.gray_bar {
+        let paint = |g| move |d: &Drawn, w: &mut Pane| paint_glass_fill(w, g, d.bounds, SEG_RADIUS);
+        if self.page.bright_bar {
+            let rest = Rest { home: true, ..rest };
+            ui.bar_with(if self.bar.is_some() { &BAR_GLASS } else { bar }, rest, self.bar.map(paint));
+        } else if self.page.gray_bar {
             let rest = Rest { slides: true, ..rest };
             ui.mark_with(if self.mark.is_some() { &BAR_GLASS } else { &SEG_MARK }, rest, self.mark.map(paint));
-        }
-        if self.page.bright_bar {
-            ui.bar_with(if self.bar.is_some() { &BAR_GLASS } else { bar }, rest, self.bar.map(paint));
         }
     }
 
@@ -242,6 +241,28 @@ impl Kit {
                     });
                 }
             });
+        });
+    }
+
+    /// 多选列表的每一行独立显示选中背景。
+    pub(in crate::view) fn row_selection<A: 'static>(&self, ui: &mut Ui<A>, on: bool) {
+        if !self.page.gray_bar {
+            return;
+        }
+        const BG: Skin = cover().round(8.0).ease(0.22);
+        static STATES: [Skin; 2] = [BG.fill(CLEAR), BG.fill(WHITE)];
+        let glass = self.mark;
+        ui.draw(&STATES[usize::from(on)], 2, move |d, pane| {
+            let a = d.fill.a.clamp(0.0, 1.0);
+            if a > 0.0 {
+                let mut color = selected_bg_fill(&current_theme());
+                if let Some(g) = glass {
+                    paint_glass_rect(pane, g, d.bounds, d.radius, 1.0, color, a);
+                } else {
+                    color.a *= a;
+                    pane.draw_slab(Slab::new(d.bounds).radii(Px(d.radius)).fill(color));
+                }
+            }
         });
     }
 

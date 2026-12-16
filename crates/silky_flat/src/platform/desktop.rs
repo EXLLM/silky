@@ -87,6 +87,12 @@ impl WindowState {
         self.minimized.get() || self.occluded.get()
     }
 
+    // 隐藏期间的重画可能被系统丢弃，恢复时即使尺寸没变也要重新登记。
+    fn resume_drawing(&self) {
+        self.frame_pending.set(true);
+        self.pane.request_redraw();
+    }
+
     /// 把此刻的内容区尺寸交给界面（界面随之重排、重画）
     fn report_size(&self) {
         let s = self.pane.inner_size();
@@ -508,16 +514,19 @@ impl Runner {
                 let s = w.pane.inner_size();
                 // Windows 最小化时报 0×0：不能交给界面，整棵树按零宽排一遍（每个字折成一行），还原时再排回来，
                 // 滚动位置、高度过渡都跟着乱。还原时会再报真的尺寸
-                w.minimized.set(s.width == 0 || s.height == 0);
+                let was_minimized = w.minimized.replace(s.width == 0 || s.height == 0);
                 if !w.minimized.get() {
                     w.report_size();
+                    if was_minimized && !w.hidden() {
+                        w.resume_drawing();
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
             WindowEvent::Occluded(occluded) => {
                 if w.occluded.replace(occluded) && !occluded {
                     w.report_size();
-                    w.request_frame();
+                    w.resume_drawing();
                 }
             }
             WindowEvent::Focused(f) => {

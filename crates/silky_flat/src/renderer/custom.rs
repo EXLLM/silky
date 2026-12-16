@@ -29,6 +29,11 @@ pub trait CustomDraw: Any + Send + Sync {
         false
     }
 
+    /// 允许在透明层上绘制后随所在节点曝光。需要背景的效果必须显式确认能独立合成。
+    fn motion_layer(&self) -> bool {
+        !self.backdrop()
+    }
+
     /// 主渲染画到它时、带着它底下已经画好的画面调用。窗口目标不能拷贝（见 [`backdrop_supported`]）或它被裁掉时不调用
     fn filter_backdrop(&self, _cx: &mut BackdropContext<'_>) {}
 

@@ -268,6 +268,7 @@ pub struct Pane {
     pub(super) vsync_wait: bool,
     pub(super) late_frame_callback: bool,
     pub(super) renderer: Option<Renderer>,
+    pub(super) motion_blur: Option<MotionBlur>,
     pub(super) typeset: Arc<Typesetter>,
     pub(super) atlas: GlyphAtlas,
     pub(super) frame_time: Instant,
@@ -313,8 +314,7 @@ pub struct Pane {
     pub(super) uploaded: bool,
     /// 上一帧因为字形贴图集装满而补画过（见 draw 末尾）：一帧就要塞满整页的画面不再接着补，免得每帧清空、重画个不停
     pub(super) atlas_retried: bool,
-    /// 上一帧因交换链重配跳过而补要过一帧：连续跳过时不再盲目链式要帧
-    pub(super) skip_retried: bool,
+    pub(super) surface_retry: super::frame_loop::SurfaceRetry,
     /// 上一帧画完时 dirty 还是真的（这一帧与它相连），见 frame_chained
     pub(super) chain_next: bool,
     pub(super) chained: bool,
@@ -368,6 +368,7 @@ impl Pane {
             vsync_wait: rt.platform.frames_wait_for_vsync(),
             late_frame_callback: rt.platform.late_frame_callback(),
             renderer: None,
+            motion_blur: None,
             typeset: rt.typeset.clone(),
             atlas: GlyphAtlas::new(),
             frame_time: crate::frame_clock::wall_now(),
@@ -397,7 +398,7 @@ impl Pane {
             landed: false,
             uploaded: false,
             atlas_retried: false,
-            skip_retried: false,
+            surface_retry: Default::default(),
             chain_next: false,
             chained: false,
             chained_now: Rc::default(),
@@ -531,5 +532,52 @@ impl Pane {
 
     pub fn submit_frame(&mut self, frame: WindowFrame) {
         self.rendered = frame.0;
+    }
+}
+
+impl Pane {
+    /// 对运动中的图层做时间曝光，默认关闭。关闭后下一帧清除残影。
+    pub fn set_motion_blur(&mut self, enabled: bool) {
+        self.configure_motion_blur(enabled.then(MotionBlur::default));
+    }
+
+    /// 调整曝光时保留当前轨迹。传入 None 会关闭效果。
+    pub fn configure_motion_blur(&mut self, settings: Option<MotionBlur>) {
+        let settings = settings.map(MotionBlur::bounded).filter(|s| s.blur > 0. || s.trail > 0.);
+        if self.motion_blur != settings {
+            self.motion_blur = settings;
+            self.redraw = true;
+        }
+    }
+}
+
+/// 运动曝光。两种强度按百分比表示，合计超过 100 时按比例分配。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlur {
+    pub blur: f64,
+    pub exposure_ms: f64,
+    pub trail: f64,
+    pub trail_ms: f64,
+    /// 效果达到一半强度时的速度（设备像素/秒）
+    pub half_speed: f64,
+}
+
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self { blur: 36., exposure_ms: 18., trail: 30., trail_ms: 84., half_speed: 190. }
+    }
+}
+
+impl MotionBlur {
+    pub fn bounded(self) -> Self {
+        let d = Self::default();
+        let limit = |v: f64, lo, hi, fallback| if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+        Self {
+            blur: limit(self.blur, 0., 100., d.blur),
+            exposure_ms: limit(self.exposure_ms, 4., 40., d.exposure_ms),
+            trail: limit(self.trail, 0., 100., d.trail),
+            trail_ms: limit(self.trail_ms, 24., 160., d.trail_ms),
+            half_speed: limit(self.half_speed, 50., 800., d.half_speed),
+        }
     }
 }

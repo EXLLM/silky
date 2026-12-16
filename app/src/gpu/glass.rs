@@ -703,6 +703,11 @@ impl CustomDraw for GlassDraw {
         fluid::register(cx, &self.settings, self.scale, self.still, shapes);
     }
 
+    fn motion_layer(&self) -> bool {
+        // 普通玻璃在拷贝背景后绘制预乘色。偏振及光学模式有专用合成路径。
+        !self.polar && !self.optic
+    }
+
     fn backdrop(&self) -> bool {
         true
     }

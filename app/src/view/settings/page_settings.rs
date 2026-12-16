@@ -99,7 +99,7 @@ macro_rules! icon_switch {
     };
 }
 
-static SECTIONS: [Section; 26] = [
+static SECTIONS: [Section; 27] = [
     Section {
         title: t("界面显示"),
         icon: Icon::Sliders,
@@ -601,7 +601,29 @@ static SECTIONS: [Section; 26] = [
                 (d.optics_zenith_arc, d.optics_horizon_arc, d.optics_iridescence, d.optics_twilight_rays, d.optics_noctilucent, d.optics_afterglow);
         },
     },
+    Section {
+        title: t("运动模糊与残影"),
+        icon: Icon::Wave,
+        note: Some(t("强度调到 0 可单独关闭。两项合计超过 100% 时按比例分配。半强度速度越低，慢速滑动时效果越明显。")),
+        fold: false,
+        switches: &[
+            Switch { label: t("动作模糊（含残影）"), hint: t("抽屉滑动和列表滚动时，沿运动轨迹留下逐渐消散的残影"), get: |p| p.motion_blur, set: |p, v| p.motion_blur = v },
+        ],
+        params: &[
+            Param { label: t("模糊强度"), range: (0.0, 100.0), step: 1.0, digits: 0, unit: "%", shown: |p| p.motion_blur, get: |p| p.motion_blur_params.blur as f32, set: |p, v| p.motion_blur_params.blur = f64::from(v) },
+            Param { label: t("曝光时间"), range: (4.0, 40.0), step: 1.0, digits: 0, unit: " ms", shown: |p| p.motion_blur, get: |p| p.motion_blur_params.exposure_ms as f32, set: |p, v| p.motion_blur_params.exposure_ms = f64::from(v) },
+            Param { label: t("残影强度"), range: (0.0, 100.0), step: 1.0, digits: 0, unit: "%", shown: |p| p.motion_blur, get: |p| p.motion_blur_params.trail as f32, set: |p, v| p.motion_blur_params.trail = f64::from(v) },
+            Param { label: t("残影时长"), range: (24.0, 160.0), step: 2.0, digits: 0, unit: " ms", shown: |p| p.motion_blur, get: |p| p.motion_blur_params.trail_ms as f32, set: |p, v| p.motion_blur_params.trail_ms = f64::from(v) },
+            Param { label: t("半强度速度"), range: (50.0, 800.0), step: 10.0, digits: 0, unit: " px/s", shown: |p| p.motion_blur, get: |p| p.motion_blur_params.half_speed as f32, set: |p, v| p.motion_blur_params.half_speed = f64::from(v) },
+        ],
+        reset: |p| {
+            p.motion_blur = false;
+            p.motion_blur_params = Default::default();
+        },
+    },
 ];
+
+const MOTION_SECTION: usize = 26;
 
 /// “帧率”“附件卡片”“选中强调色”在 SECTIONS 里的位置
 const FPS_SECTION: usize = 22;
@@ -732,6 +754,7 @@ static PAGES: [(&str, &[Card]); 5] = [
     (
         t("动画"),
         &[
+            Card::Section(MOTION_SECTION),
             Card::Section(6),
             Card::Section(7),
             Card::Section(9),
@@ -1156,3 +1179,21 @@ static FPS_BOX: Skin = block().w(84.0);
 static FPS_UNIT: Type = ty(12.0, TEXT);
 static COLOR_ROW: Skin = row().center().between().gap(14.0).pad_xy(10.0, 5.0).pointer();
 const SWATCH: Skin = block().fixed().size(22.0, 22.0).round(ROUND).border(1.0, EDGE);
+
+#[test]
+fn motion_blur_card_keeps_values_until_reset() {
+    let card = &SECTIONS[MOTION_SECTION];
+    let mut p = PageSettings::default();
+    let switch = &card.switches[0];
+    assert!(card.params.iter().all(|param| !(param.shown)(&p)));
+    (switch.set)(&mut p, true);
+    for (param, value) in card.params.iter().zip([0., 32., 75., 150., 280.]) {
+        assert!((param.shown)(&p));
+        (param.set)(&mut p, value);
+    }
+    (switch.set)(&mut p, false);
+    (switch.set)(&mut p, true);
+    assert_eq!(p.motion_blur_params, MotionBlur { blur: 0., exposure_ms: 32., trail: 75., trail_ms: 150., half_speed: 280. });
+    (card.reset)(&mut p);
+    assert_eq!(p, PageSettings::default());
+}
